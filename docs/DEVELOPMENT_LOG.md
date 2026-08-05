@@ -1,0 +1,149 @@
+# 开发记录
+
+## 2026-07-30：第一阶段盘点与采集核心
+
+环境与设备：
+
+- 本地 SDK：FaysSense VIKit 3.5.2-r1；线上最新文档显示 3.9.0，因此当前实现严格以本地
+  3.5.2 头文件和 aarch64 动态库为准。
+- RK3588：Ubuntu 22.04.5、Linux 6.1.141、8 核、7.7 GiB 内存、OpenCV 4.5.4。
+- 相机枚举为 FTDI 602e USB 3.0 设备；SDK 脚本识别
+  `stereo_dev_port=/dev/video1`、`imu_dev_port=/dev/video3`。
+- 当前配置：单目 1280x800、双目 25 FPS、RAW、IMU 开启。
+- `/home/admin` 位于 RK3588 eMMC/ext4；可用空间约 20 GiB。
+
+旧 Qt 项目 `/home/admin/FayDataCollector` 的主要问题：
+
+- 图像、IMU 和 VIO 在同一轮询线程串行执行；每帧 VIO 会额外 clone 图像。
+- 每取得一帧后固定轮询 10 次 IMU，并穿插 `usleep(1000)`，造成数据源互相阻塞。
+- Qt signal、显示转换和算法处理进入采集热路径。
+- SDK 官方 `record.cpp` 逐帧 BMP 编码/小文件写入，IMU CSV 高频格式化并 flush。
+- 官方轮询队列只复制 `AtrakImage` 结构体而不复制底层图像，队列中的指针指向同一复用
+  缓冲区，存在帧内容被覆盖的风险。
+
+第一版实现决策：
+
+- 使用 SDK 图像/IMU 回调，两个数据源互不阻塞。
+- 图像回调复制到预分配内存池；IMU 回调复制到固定环形队列。
+- 单独记录线程批量写 IMU、顺序写原始图像，核心不使用 Qt/OpenCV。
+- SDK 3.5.2 的 `libfays_vikit.so` 未声明 OpenCV ELF `NEEDED` 项，但含未解析 OpenCV
+  符号；应用链接时需显式加入 `opencv_core`、`opencv_imgproc`，采集代码本身不调用它们。
+- 原始传感器时间戳是同步基准；主机 `CLOCK_MONOTONIC` 时间仅用于测量到达延迟。
+- `sync.csv` 为每帧记录 `(上一图像时间戳, 当前图像时间戳]` 的 IMU 样本区间。
+- Web 展示、VIO、Hand Tracker 后续作为独立消费者或进程接入，不允许反压采集回调。
+
+待实机验证：
+
+- SDK 回调实际帧尺寸、字节数、左右目上下顺序。
+- 25 FPS 持续采集时的图像/IMU 实际速率和任何 SDK 序号跳变。
+- 图像与最近 IMU 的时间差分布、每帧 IMU 数量分布、时间戳是否同一硬件时钟域。
+- eMMC 连续写入吞吐和长时间温度/CPU 频率稳定性。
+
+### 10 秒实机短测
+
+- 稳定图像速率 24.9 FPS，IMU 约 1035 Hz；管线图像/IMU 丢弃均为 0。
+- 图像格式为 1280x1600x1、2,048,000 bytes，双目按上下方向拼接。
+- 稳定帧间 IMU 数量 41–42；最近 IMU 与图像时间差平均约 484 us、最大 960 us。
+- 图像与 IMU 时间戳均无回退，确认处于同一硬件时间域。
+- 出现 1 次 80 ms 图像时间戳间隔（正常 40 ms），但 SDK 序号连续且管线无丢弃，归类为
+  相机/SDK 上游的传感器周期缺口，后续单独统计。
+- RAW 图像负载约 48.83 MiB/s，即约 171.7 GiB/小时。
+
+### 20/30 秒复测与系统诊断
+
+- 20 秒：482 图像、20,705 IMU，管线零丢弃；峰值 RSS 约 129 MiB，整进程 CPU 约 33%
+  （约三分之一个 CPU 核心）。
+- 30 秒：733 图像、31,077 IMU，管线零丢弃，完整性检查 PASS。
+- 系统初始 `usbfs_memory_mb=16`、DDR governor=`dmc_ondemand`。按官方 FAQ 临时改为
+  2048 / `performance` 后，管线性能稳定，但 30 秒内仍有 1 次 80 ms 上游周期缺口。
+- UVC `-71` 日志集中出现在 SDK 启动阶段，与运行中 80 ms 时间戳缺口时刻不重合，暂不能
+  认定为直接原因。设置不做持久化，重启会恢复。
+- AddressSanitizer + UndefinedBehaviorSanitizer 版本完成 5 秒实机采集，无报错；106 图像、
+  5,189 IMU，完整性检查 PASS，该轮所有图像间隔均为 40 ms。
+- A/B 测试后已把 `usbfs_memory_mb` 和 DDR governor 恢复为原值 16 / `dmc_ondemand`；
+  调优脚本保留但未安装为开机服务。
+
+## 2026-07-31：SDK 3.9.0 升级与独立 Web 预览
+
+- 新 SDK 位于 `/home/admin/FaysSense_VI_Kit_Release-v3.9.0`，未覆盖旧 SDK；采集项目默认
+  链接 3.9.0 的 `libfays_vikit.so`，实机确认稳定约 25 FPS 和约 1035 Hz，管线零丢弃。
+- 新版默认示例配置的设备节点和分辨率不适配当前硬件，因此新增
+  `config/fays_vikit_rk3588.yaml`（`/dev/video1`、`/dev/video3`、单目 1280x800、25 FPS）。
+- `fay_capture --preview-shm ... --preview-fps 10` 在写盘线程成功写入图像后限频发布最新帧；
+  `fay_preview` 独立进程读取 POSIX shared memory、拼成左右并排画面、JPEG 编码并提供 MJPEG。
+- 35 秒实机复测中共享内存 generation 连续递增，MJPEG 端点 1 秒输出约 405 KiB，确认实时数据
+  路径正常。采集结束后预览服务仍保留最后一帧，因此视觉上会像静止图像。
+- 修复预览流在 3 秒无新帧时自动断开的行为，并增加 `/health` 与页面状态：超过 1.5 秒未更新时
+  明确显示 `No current capture`，下一次采集启动后同一浏览器页面会恢复更新。
+
+## 2026-07-31：安全采集模式与 FFV1 无损视频
+
+- 原先 CLI 默认记录 RAW，单目 1280x800、25 FPS 的上下拼接双目约为 48.8 MB/s；这会在短时间
+  填满 eMMC，且 YAML 相机配置不应承担应用层记录策略。
+- 采集模式改为显式 `--mode preview|raw|ffv1`，默认 `preview`，不创建会话目录、不落盘；raw
+  保持已有二进制格式；ffv1 输出无损 Matroska 视频、IMU 二进制和逐帧硬件时间戳 CSV。
+- FFV1 使用独立预分配、有限容量的消费者队列及 ffmpeg 子进程，不能反压 SDK 回调。10 秒实机验证
+  212 帧、零采集丢帧、FFV1 视频 164 MB、ffprobe 确认 codec=ffv1、gray、1280x1600、212 帧。
+- raw/ffv1 默认在可用空间低于 2 GiB 时正常停止；阈值可由 `--min-free-gib` 调整。
+# 2026-07-31 — Basalt realtime VIO baseline
+
+- 新增独立 VIO 共享内存环：`VioInputPublisher` 从记录线程扇出每帧的下采样双目灰度图
+  （每目 `640x400`，与工厂 KB4 标定一致）与原始 IMU；不使用 latest-only Web preview，且不反压
+  SDK 回调。
+- 新增 `fay_vio_basalt`，接入 `/home/admin/basalt-monado/build/libbasalt_internal.a`。注意该目录的
+  `libbasalt.so` 仅导出 Monado VIT C API，不能用于 C++ VIO 工厂；构建目标显式链接内部静态库、
+  TBB、fmt 和 OpenCV features2d。
+- 新增 `tools/export_basalt_calib.py`、`config/fays_basalt_calib.json` 与
+  `config/basalt_realtime.json`。转换器将 SDK 的 IMU→相机外参取逆，写入 Basalt 的相机→IMU 外参；
+  使用当前工厂标定的平均相机–IMU time shift `-3.809 ms`。
+- 实机确认图像与 IMU 使用同一硬件时间基准（raw `sync.csv` 的最近 IMU 偏差小于 1 ms）。Basalt
+  内部打印相对时间，不能误判为时钟域不同。SDK IMU 仍偶发时间回退，适配器会丢弃不严格递增的样本。
+- 2026-07-31 长时 preview-only 测试：约 56 秒，采集 1338 图像/57200 IMU；Basalt 提交
+  868 图像/36584 IMU，输出 867 位姿，VIO 输入环无覆盖丢帧，剔除 4 个回退 IMU。
+
+## 2026-07-31：ORB-SLAM3 接入准备
+
+- 使用 `https://ghfast.top/github.com/UZ-SLAMLab/ORB_SLAM3.git` 在 RK3588 获取官方源码；该项目及
+  本适配器链接方式受 GPL-3.0-or-later 约束，和 BSD-3-Clause 的 Basalt 需在发布时分别处理。
+- 新增 `fay_vio_orbslam3`：独立进程读取既有 VIO 共享内存，按下一图像硬件时间点截断 IMU 批次，
+  使用 `System::IMU_STEREO` 和关闭的 Viewer 调用 `TrackStereo`。输出时将 ORB 返回的 `T_c_w`
+  取逆为网页统一使用的 `T_w_c`。
+- 新增 `config/fays_orbslam3_stereo_inertial.yaml`，从当前 KB4 工厂参数生成双相机内参、右→左外参与
+  左相机→IMU 外参；此条记录仅说明接入准备，是否稳定初始化、轨迹质量和 RK3588 性能必须以完成
+  上游库构建后的实机运行结果更新。
+- 实机启动日志发现上游 `Settings::readCamera2()` 在 Kannala-Brandt 分支错误读取 `Camera1.k1..k4`，
+  使右目畸变参数退化为左目参数。新增 `tools/patch_orbslam3_kb4.py`：它只在精确匹配该四行上游文本时
+  改为 `Camera2.k1..k4`，否则报错退出；运行 VIO 前必须重新编译 ORB-SLAM3。
+- 2026-07-31 实机：Pangolin 0.6 以 `-j2` 在用户目录构建（关闭 Python 与不兼容新版 FFmpeg 的
+  可选驱动）；ORB-SLAM3 核心库最终以 `-j1` 构建，以免 GCC 编译大模板单元耗尽内存。适配器与
+  `fay_capture --mode preview` 运行正常，轨迹 CSV 持续产生；静止设备会触发 ORB 的“运动不足”IMU
+  初始化重置，故该轮不能据此评价定位精度。
+- 预览服务新增只读 `/vio/trajectory`：仅读取 CSV 最后的 256 KiB、最多返回 750 个位置点；8001
+  页面以独立的 500 ms 轮询绘制 X-Z 俯视轨迹，JPEG/MJPEG、HTTP 和轨迹读取均不进入采集回调。
+
+## 2026-07-31：运行时间可观测性与 LK-PnP 对照后端
+
+- 新增 `vio_runtime_status.hpp`。VIO 每秒以临时文件 + rename 写入状态 JSON；preview 提供
+  `/vio/status` 并在页面 XYZ/距离旁显示最新与 EWMA 平均处理时间。Basalt 的时间定义为图像提交
+  至异步状态输出的链路等待时间；首次实机约 81 ms（均值约 79 ms）。
+- 从 `FastUvcRecorder/src/vio_worker.cpp` 移植为独立 `fay_vio_lk_pnp`：保留 100 个特征、LK 21×21/
+  3 层、5×5 SAD 与 PnP-RANSAC(80)；SDK IMU 已是 rad/s、m/s²，因此适配器直接使用这些单位，并以
+  工厂 camera→IMU 旋转将 PnP 相机位移转到互补姿态世界系。
+- 本机不是原项目的针孔水平对极相机，故新增 KB4→320×200 虚拟针孔双目重映射；右图使用 factory
+  `T_c1_c2` 旋转校正。首次实机运行约 25 FPS、仅 1 帧输入跳过、84–89 PnP 内点、处理均值约 24 ms。
+  该算法没有 BA/闭环/重定位，累计位置不能未验证即视为真实距离。
+
+## 2026-08-01：Basalt 备份与直接 V4L2 验证
+
+- 从 RK3588 `/home/admin/basalt-monado` 导出精简源码和实际产物，保存为本机
+  `Basalt_RK3588_Backup_20260801_v2`。精简源码保留 `BASALT_BUILD_SHARED_LIBRARY_ONLY=ON` 所需
+  的核心源文件、VIT/Monado 适配、CMake 和必要 third-party headers；板端 CMake 配置验证通过。
+- 备份的 RK3588 产物为 `libbasalt_internal.a`（约 6.97 MiB）和 `libbasalt.so`（约 3.38 MiB）。
+  构建参数为 Release、GCC 11.4、float 实例化开启、double 关闭、shared-only 开启。
+- 不启动 FaySense SDK，直接使用 `v4l2-ctl` 取流成功：`/dev/video1` 支持 `2560×801 GREY @25`
+  和 `1280×401 GREY @50`，`/dev/video3` 支持 `10×120 YUYV @1000`。这证明原始视频/IMU 的
+  V4L2 通道可独立读取。
+- V4L2 节点由内核 `uvcvideo` 创建；直接 V4L2 取流不依赖 `libft602.so`。但 `libfays_vikit.so` 的
+  ELF 依赖明确包含 `libft602.so`，因此运行 SDK、设备控制、ROM/标定读取仍需安装 FT602 运行库。
+- V4L2 帧不自动提供 SDK `AtrakImage`/`AtrakIMU` 的应用层拆分、工厂标定和统一硬件纳秒时间语义；
+  直接 V4L2 适合低层实验，当前高同步 VIO 仍以 SDK 链路为可靠基线。

@@ -1,0 +1,79 @@
+%YAML:1.0
+
+# FaysSense VI Kit v3.9.0 factory calibration, one 640x400 fisheye image per eye.
+# The two input images are already hardware-synchronised; no rectification is applied.
+File.version: "1.0"
+
+Camera.type: "KannalaBrandt8"
+Camera1.fx: 231.64584350585938
+Camera1.fy: 231.50888061523438
+Camera1.cx: 314.2051696777344
+Camera1.cy: 193.38653564453125
+Camera1.k1: 0.059663765132427
+Camera1.k2: 0.011915389448404
+Camera1.k3: -0.004831262398511
+Camera1.k4: 0.000572173448745
+
+Camera2.fx: 230.84828186035156
+Camera2.fy: 230.72084045410156
+Camera2.cx: 327.7949523925781
+Camera2.cy: 197.2056121826172
+Camera2.k1: 0.052316844463348
+Camera2.k2: 0.043249644339085
+Camera2.k3: -0.043305825442076
+Camera2.k4: 0.017361201345921
+
+# Right camera -> left camera, derived from the factory camera -> IMU transforms.
+Stereo.T_c1_c2: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [0.999874448589, 0.0099689203799, 0.0123169673682, 0.0801989143483,
+         -0.00979089384014, 0.999847938078, -0.0144304926529, 0.0000598607661594,
+         -0.0124589508587, 0.0143080867643, 0.9998200104, 0.000674466799189,
+         0.0, 0.0, 0.0, 1.0]
+
+Camera1.overlappingBegin: 0
+Camera1.overlappingEnd: 639
+Camera2.overlappingBegin: 0
+Camera2.overlappingEnd: 639
+Camera.width: 640
+Camera.height: 400
+Camera.fps: 25
+Camera.RGB: 0
+Stereo.ThDepth: 40.0
+
+# IMU body <- left-camera (camera -> IMU), from the factory calibration.
+IMU.T_b_c1: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: f
+  data: [-0.999955160151, -0.00895154861469, -0.0030898972785, -0.00214584407529,
+          0.00886467572505, -0.999594277654, 0.0270683875634, 0.00946204669186,
+         -0.00333094762533, 0.0270397828836, 0.999628808573, 0.0120393545015,
+          0.0, 0.0, 0.0, 1.0]
+
+# SDK factory noise densities/random walks. ORB-SLAM3 scales these by IMU.Frequency.
+IMU.NoiseGyro: 0.000806374
+IMU.NoiseAcc: 0.00718758
+IMU.GyroWalk: 0.00000827197
+IMU.AccWalk: 0.0000716249
+IMU.Frequency: 1035.0
+
+ORBextractor.nFeatures: 1000
+ORBextractor.scaleFactor: 1.2
+ORBextractor.nLevels: 8
+ORBextractor.iniThFAST: 20
+ORBextractor.minThFAST: 7
+
+# Viewer is disabled by the adapter, but ORB-SLAM3 requires these keys.
+Viewer.KeyFrameSize: 0.05
+Viewer.KeyFrameLineWidth: 1.0
+Viewer.GraphLineWidth: 0.9
+Viewer.PointSize: 2.0
+Viewer.CameraSize: 0.08
+Viewer.CameraLineWidth: 3.0
+Viewer.ViewpointX: 0.0
+Viewer.ViewpointY: -0.7
+Viewer.ViewpointZ: -3.5
+Viewer.ViewpointF: 500.0
