@@ -93,7 +93,10 @@ def main() -> int:
     session = args.session.resolve()
 
     manifest = json.loads((session / "session.json").read_text(encoding="utf-8"))
-    frames = read_csv(session / "frames.csv")
+    frame_index = session / "frames.csv"
+    if not frame_index.exists():
+        frame_index = session / "video_frames.csv"
+    frames = read_csv(frame_index)
     sync_rows = read_csv(session / "sync.csv")
     imu = inspect_imu(session / "imu.bin")
 
@@ -127,7 +130,10 @@ def main() -> int:
     image_mib_per_second = image_bytes / (1024 * 1024) / sensor_duration if sensor_duration else 0.0
 
     print(f"session: {session}")
-    print(f"state/sdk: {manifest.get('state')} / {manifest.get('sdk_version')}")
+    print(
+        f"state/sdk/mode: {manifest.get('state')} / {manifest.get('sdk_version')} / "
+        f"{manifest.get('capture_mode', 'legacy')}"
+    )
     if frames:
         first = frames[0]
         print(
@@ -162,16 +168,27 @@ def main() -> int:
             f"nearest |dt| mean/p95/max={statistics.fmean(nearest_delta_us):.1f}/"
             f"{percentile(nearest_delta_us, 0.95):.1f}/{max(nearest_delta_us):.1f} us"
         )
-    print(
-        "storage: "
-        f"image payload {image_mib_per_second:.2f} MiB/s, "
-        f"about {image_mib_per_second * 3600 / 1024:.1f} GiB/hour"
-    )
+    video_files = list(session.glob("stereo_*.mkv"))
+    if video_files and sensor_duration:
+        encoded_mib_per_second = video_files[0].stat().st_size / (1024 * 1024) / sensor_duration
+        print(
+            "storage: "
+            f"encoded {encoded_mib_per_second:.2f} MiB/s, "
+            f"about {encoded_mib_per_second * 3600 / 1024:.1f} GiB/hour; "
+            f"raw source payload {image_mib_per_second:.2f} MiB/s"
+        )
+    else:
+        print(
+            "storage: "
+            f"image payload {image_mib_per_second:.2f} MiB/s, "
+            f"about {image_mib_per_second * 3600 / 1024:.1f} GiB/hour"
+        )
 
     valid = (
         manifest.get("state") == "complete"
         and manifest.get("healthy") is True
         and len(frames) == manifest.get("images_written")
+        and (manifest.get("video_frames_encoded", len(frames)) == len(frames))
         and len(sync_rows) == len(frames)
         and imu["records"] == manifest.get("imu_written")
         and frame_regressions == 0

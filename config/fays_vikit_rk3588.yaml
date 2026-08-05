@@ -12,12 +12,14 @@ rgb_cam_width: 1920
 rgb_cam_height: 1080
 
 ############################## Stereo Camera ##############################
-# Discovered on the target using scripts/extract.sh.
-stereo_dev_port: /dev/video1
+# NanoPi-M6 target discovered on 2026-08-05 using scripts/extract.sh.
+# The install helper rewrites these two nodes after reboot/device replacement.
+stereo_dev_port: /dev/video40
 stereo_single_cam_width: 1280
 stereo_single_cam_height: 800
 stereo_fps: 25
-stereo_color_mode: 0
+# This module has colour sensors; SDK outputs packed BGR8 when set to 1.
+stereo_color_mode: 1
 stereo_awb: 1
 stereo_R_gain: 1.
 stereo_G_gain: 0.6
@@ -30,7 +32,7 @@ right_cam_rotate_180: 1
 stereo_swap_lr: 0
 
 ################################### IMU ###################################
-imu_dev_port: /dev/video3
+imu_dev_port: /dev/video42
 gravity: 9.7946
 
 ################################### COMMON ################################

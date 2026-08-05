@@ -12,6 +12,7 @@
 
 #include "fay_capture/pipeline.hpp"
 #include "fay_capture/ffv1_encoder.hpp"
+#include "fay_capture/mpp_encoder.hpp"
 #include "fay_capture/preview_shm.hpp"
 #include "fay_capture/record_format.hpp"
 #include "fay_capture/vio_input_shm.hpp"
@@ -22,6 +23,7 @@ enum class CaptureMode {
     Preview,
     Raw,
     Ffv1,
+    Mpp,
 };
 
 struct RecorderOptions {
@@ -36,6 +38,7 @@ struct RecorderOptions {
     std::uint32_t vio_imu_slots = 8192U;
     std::uint32_t vio_image_width = 640U;
     std::uint32_t vio_eye_height = 400U;
+    std::uint32_t mpp_fixed_qp = 10U;
 };
 
 struct RecorderStatsSnapshot {
@@ -47,6 +50,8 @@ struct RecorderStatsSnapshot {
     std::uint64_t image_sdk_sequence_gaps = 0;
     std::uint64_t image_timestamp_gap_events = 0;
     std::uint64_t estimated_sensor_frames_missing = 0;
+    std::uint64_t video_frames_encoded = 0;
+    std::uint64_t video_frames_dropped = 0;
     bool healthy = true;
 };
 
@@ -121,6 +126,7 @@ private:
     std::unique_ptr<PreviewPublisher> preview_publisher_;
     std::unique_ptr<VioInputPublisher> vio_input_publisher_;
     std::unique_ptr<Ffv1Encoder> ffv1_encoder_;
+    std::unique_ptr<MppEncoder> mpp_encoder_;
 
     std::atomic<std::uint64_t> images_written_{0};
     std::atomic<std::uint64_t> image_bytes_written_{0};

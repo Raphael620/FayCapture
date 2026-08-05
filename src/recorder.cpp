@@ -75,6 +75,16 @@ std::string json_escape(const std::string& input) {
     return out.str();
 }
 
+const char* capture_mode_name(CaptureMode mode) {
+    switch (mode) {
+        case CaptureMode::Preview: return "preview";
+        case CaptureMode::Raw: return "raw";
+        case CaptureMode::Ffv1: return "ffv1";
+        case CaptureMode::Mpp: return "mpp_h265";
+    }
+    return "unknown";
+}
+
 }  // namespace
 
 Recorder::Recorder(CapturePipeline& pipeline, RecorderOptions options)
@@ -129,6 +139,16 @@ bool Recorder::start(const std::filesystem::path& config_path, const std::string
             return false;
         }
     }
+    if (options_.mode == CaptureMode::Mpp) {
+        mpp_encoder_ = std::make_unique<MppEncoder>(MppEncoderOptions{
+            session_directory_ / "stereo_h265.mkv", session_directory_ / "video_frames.csv",
+            25.0, 16U, options_.preview_max_frame_bytes, options_.mpp_fixed_qp});
+        if (!mpp_encoder_->start(error)) {
+            mpp_encoder_.reset();
+            close_outputs();
+            return false;
+        }
+    }
     running_.store(true, std::memory_order_release);
     writer_thread_ = std::thread(&Recorder::run, this);
     return true;
@@ -148,6 +168,9 @@ void Recorder::stop() {
     }
     if (ffv1_encoder_ != nullptr) {
         ffv1_encoder_->stop();
+    }
+    if (mpp_encoder_ != nullptr) {
+        mpp_encoder_->stop();
     }
     if (options_.mode != CaptureMode::Preview) {
         write_manifest(config_path_, sdk_version_, true);
@@ -412,6 +435,8 @@ bool Recorder::write_frame(std::uint32_t slot_index) {
         recorded_frame = true;
     } else if (options_.mode == CaptureMode::Ffv1) {
         recorded_frame = ffv1_encoder_ != nullptr && ffv1_encoder_->try_enqueue(slot);
+    } else if (options_.mode == CaptureMode::Mpp) {
+        recorded_frame = mpp_encoder_ != nullptr && mpp_encoder_->try_enqueue(slot);
     }
     if (recorded_frame) {
         images_written_.fetch_add(1U, std::memory_order_relaxed);
@@ -508,6 +533,7 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         << "  \"format_version\": " << kFormatVersion << ",\n"
         << "  \"state\": \"" << (final ? "complete" : "recording") << "\",\n"
         << "  \"sdk_version\": \"" << json_escape(sdk_version) << "\",\n"
+        << "  \"capture_mode\": \"" << capture_mode_name(options_.mode) << "\",\n"
         << "  \"source_config\": \"" << json_escape(config_path.string()) << "\",\n"
         << "  \"images_received\": " << pipeline_stats.images_received << ",\n"
         << "  \"images_written\": " << recorder_stats.images_written << ",\n"
@@ -531,6 +557,8 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         << recorder_stats.image_timestamp_gap_events << ",\n"
         << "  \"estimated_sensor_frames_missing\": "
         << recorder_stats.estimated_sensor_frames_missing << ",\n"
+        << "  \"video_frames_encoded\": " << recorder_stats.video_frames_encoded << ",\n"
+        << "  \"video_frames_dropped\": " << recorder_stats.video_frames_dropped << ",\n"
         << "  \"healthy\": " << (recorder_stats.healthy ? "true" : "false") << "\n"
         << "}\n";
 }
@@ -542,6 +570,13 @@ void Recorder::fail(const std::string& message) {
 
 RecorderStatsSnapshot Recorder::stats() const noexcept {
     const bool ffv1_healthy = ffv1_encoder_ == nullptr || ffv1_encoder_->stats().healthy;
+    const bool mpp_healthy = mpp_encoder_ == nullptr || mpp_encoder_->stats().healthy;
+    const std::uint64_t encoded =
+        (ffv1_encoder_ == nullptr ? 0U : ffv1_encoder_->stats().frames_encoded) +
+        (mpp_encoder_ == nullptr ? 0U : mpp_encoder_->stats().frames_encoded);
+    const std::uint64_t dropped =
+        (ffv1_encoder_ == nullptr ? 0U : ffv1_encoder_->stats().frames_dropped) +
+        (mpp_encoder_ == nullptr ? 0U : mpp_encoder_->stats().frames_dropped);
     return RecorderStatsSnapshot{
         images_written_.load(std::memory_order_relaxed),
         image_bytes_written_.load(std::memory_order_relaxed),
@@ -551,7 +586,9 @@ RecorderStatsSnapshot Recorder::stats() const noexcept {
         image_sdk_sequence_gaps_.load(std::memory_order_relaxed),
         image_timestamp_gap_events_.load(std::memory_order_relaxed),
         estimated_sensor_frames_missing_.load(std::memory_order_relaxed),
-        healthy_.load(std::memory_order_relaxed) && ffv1_healthy};
+        encoded,
+        dropped,
+        healthy_.load(std::memory_order_relaxed) && ffv1_healthy && mpp_healthy};
 }
 
 }  // namespace fay_capture

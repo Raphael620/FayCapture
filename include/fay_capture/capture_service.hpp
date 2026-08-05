@@ -24,6 +24,7 @@ struct CaptureOptions {
     std::uint32_t vio_imu_slots = 8192U;
     std::uint32_t vio_image_width = 640U;
     std::uint32_t vio_eye_height = 400U;
+    std::uint32_t mpp_fixed_qp = 10U;
 };
 
 struct CaptureStatsSnapshot {

@@ -18,7 +18,8 @@ def numbers(text: str):
 
 
 def yaml_data(source: str, key: str, expected: int):
-    start = re.search(rf"^\s*{re.escape(key)}:\s*$", source, re.MULTILINE)
+    start = re.search(rf"^\s*{re.escape(key)}:\s*(?:!!opencv-matrix)?\s*$",
+                      source, re.MULTILINE)
     if not start:
         raise ValueError(f"cannot find matrix '{key}'")
     # Matrix dumps use a short OpenCV block. Limit the search to its following
@@ -87,8 +88,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="FaysSense calibration YAML")
     parser.add_argument("output", type=Path, help="Basalt calibration JSON")
-    parser.add_argument("--camera-time-offset-s", type=float, default=-0.003809,
-                        help="camera timestamp offset to IMU clock in seconds (default: factory mean)")
+    parser.add_argument("--camera-time-offset-s", type=float,
+                        help="camera timestamp offset to IMU clock in seconds (default: mean of YAML camera offsets)")
     args = parser.parse_args()
     source = args.input.read_text(encoding="utf-8")
     width = int(yaml_scalar(source, "image_width", 640))
@@ -105,6 +106,13 @@ def main():
     accel_noise = yaml_scalar(source, "accelerometer_noise_density", 0.00718758)
     accel_walk = yaml_scalar(source, "accelerometer_random_walk", 7.16249e-05)
     update_rate = yaml_scalar(source, "update_rate", 1035.0)
+    camera_time_offset = args.camera_time_offset_s
+    if camera_time_offset is None:
+        offset0 = yaml_scalar(source, "timeshift_cam0_imu", math.nan)
+        offset1 = yaml_scalar(source, "timeshift_cam1_imu", math.nan)
+        if not math.isfinite(offset0) or not math.isfinite(offset1):
+            raise ValueError("calibration has no camera/IMU time offsets; pass --camera-time-offset-s")
+        camera_time_offset = (offset0 + offset1) * 0.5
 
     def intrinsics(matrix, distortion):
         return {"camera_type": "kb4", "intrinsics": {
@@ -122,7 +130,7 @@ def main():
         "gyro_noise_std": [gyro_noise] * 3,
         "accel_bias_std": [accel_walk] * 3,
         "gyro_bias_std": [gyro_walk] * 3,
-        "cam_time_offset_ns": round(args.camera_time_offset_s * 1_000_000_000),
+        "cam_time_offset_ns": round(camera_time_offset * 1_000_000_000),
         "vignette": []
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -12,6 +12,7 @@ set(FAYS_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../FaysSense_VI_Kit_Release-v3.9.
     CACHE PATH "Path to FaysSense VIKit SDK")
 option(FAY_ENABLE_BASALT "Build the Basalt VIO adapter" OFF)
 set(BASALT_ROOT "/home/admin/basalt-monado" CACHE PATH "Basalt/Monado source root")
+option(FAY_ENABLE_RKNN "Build RKNN hand tracking tools" OFF)
 option(FAY_ENABLE_ORB_SLAM3 "Build the ORB-SLAM3 VIO adapter" OFF)
 set(ORB_SLAM3_ROOT "/home/admin/ORB_SLAM3" CACHE PATH "ORB-SLAM3 source root")
 set(PANGOLIN_ROOT "/home/admin/Pangolin-v0.6" CACHE PATH "Pangolin v0.6 source root")
@@ -22,6 +23,27 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     set(FAYS_ARCH x86_64)
 else()
     message(FATAL_ERROR "Unsupported processor: ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+if(FAY_ENABLE_RKNN)
+    find_path(RKNN_INCLUDE_DIR rknn_api.h PATHS /usr/include /usr/local/include REQUIRED)
+    find_library(RKNN_RUNTIME_LIBRARY NAMES rknnrt PATHS /usr/lib /usr/local/lib REQUIRED)
+    add_executable(fay_rknn_inspect src/rknn_inspect.cpp)
+    target_include_directories(fay_rknn_inspect PRIVATE "${RKNN_INCLUDE_DIR}")
+    target_link_libraries(fay_rknn_inspect PRIVATE "${RKNN_RUNTIME_LIBRARY}")
+    target_compile_options(fay_rknn_inspect PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+
+    add_executable(fay_hand_tracker
+        src/hand_tracker.cpp
+        src/rknn_model.cpp
+        src/preview_shm.cpp
+    )
+    target_include_directories(fay_hand_tracker PRIVATE
+        include "${FAYS_SDK_ROOT}/include" "${RKNN_INCLUDE_DIR}")
+    target_link_libraries(fay_hand_tracker PRIVATE
+        Threads::Threads "${RKNN_RUNTIME_LIBRARY}" ${OpenCV_LIBS})
+    target_compile_options(fay_hand_tracker PRIVATE
+        -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
 if(FAY_ENABLE_ORB_SLAM3)
@@ -87,12 +109,18 @@ add_executable(fay_capture
     src/capture_service.cpp
     src/recorder.cpp
     src/ffv1_encoder.cpp
+    src/mpp_encoder.cpp
     src/preview_shm.cpp
     src/vio_input_shm.cpp
 )
 
 add_executable(fay_preview
     src/preview_server.cpp
+    src/preview_shm.cpp
+)
+
+add_executable(fay_preview_publish_image
+    tools/preview_publish_image.cpp
     src/preview_shm.cpp
 )
 
@@ -122,6 +150,11 @@ target_link_libraries(fay_preview PRIVATE
     Threads::Threads
     ${OpenCV_LIBS}
 )
+target_include_directories(fay_preview_publish_image PRIVATE
+    include "${FAYS_SDK_ROOT}/include")
+target_link_libraries(fay_preview_publish_image PRIVATE ${OpenCV_LIBS})
+target_compile_options(fay_preview_publish_image PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 target_include_directories(fay_vio_lk_pnp PRIVATE
     include
     "${FAYS_SDK_ROOT}/include"
@@ -154,6 +187,12 @@ if(FAY_ENABLE_BASALT)
         PATHS "${BASALT_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
     find_path(BASALT_HEADERS_DIR basalt/calibration/calibration.hpp
         PATHS "${BASALT_ROOT}/thirdparty/basalt-headers/include" NO_DEFAULT_PATH REQUIRED)
+    find_path(SOPHUS_INCLUDE_DIR sophus/se3.hpp
+        PATHS
+            "${BASALT_ROOT}/thirdparty/basalt-headers/thirdparty/Sophus"
+            /usr/include
+            /usr/local/include
+        REQUIRED)
     find_library(BASALT_INTERNAL_LIBRARY NAMES basalt_internal
         PATHS "${BASALT_ROOT}/build" NO_DEFAULT_PATH REQUIRED)
 
@@ -166,6 +205,7 @@ if(FAY_ENABLE_BASALT)
         "${FAYS_SDK_ROOT}/include"
         "${BASALT_INCLUDE_DIR}"
         "${BASALT_HEADERS_DIR}"
+        "${SOPHUS_INCLUDE_DIR}"
         "${BASALT_ROOT}/thirdparty/vit"
         "${BASALT_ROOT}/build/include"
     )

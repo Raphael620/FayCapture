@@ -36,7 +36,10 @@ fay_capture::CaptureMode parse_mode(const std::string& value) {
     if (value == "ffv1") {
         return fay_capture::CaptureMode::Ffv1;
     }
-    throw std::runtime_error("--mode must be preview, raw, or ffv1");
+    if (value == "mpp") {
+        return fay_capture::CaptureMode::Mpp;
+    }
+    throw std::runtime_error("--mode must be preview, raw, ffv1, or mpp");
 }
 
 const char* mode_name(fay_capture::CaptureMode mode) {
@@ -44,6 +47,7 @@ const char* mode_name(fay_capture::CaptureMode mode) {
         case fay_capture::CaptureMode::Preview: return "preview-only";
         case fay_capture::CaptureMode::Raw: return "raw recording";
         case fay_capture::CaptureMode::Ffv1: return "FFV1 recording";
+        case fay_capture::CaptureMode::Mpp: return "MPP H.265 recording";
     }
     return "unknown";
 }
@@ -52,7 +56,7 @@ void print_usage(const char* executable) {
     std::cout
         << "Usage: " << executable << " --config PATH [options]\n\n"
         << "Options:\n"
-        << "  --mode MODE               preview (default), raw, or ffv1\n"
+        << "  --mode MODE               preview (default), raw, ffv1, or mpp\n"
         << "  --output PATH             Recording root for raw/ffv1 (default: ./recordings)\n"
         << "  --duration SECONDS        Stop automatically; 0 means until SIGINT\n"
         << "  --frame-pool COUNT        Preallocated image slots (default: 12)\n"
@@ -66,6 +70,7 @@ void print_usage(const char* executable) {
         << "  --status-interval SEC     Console statistics interval (default: 1)\n"
         << "  --data-sync-interval SEC  fdatasync interval; 0 means shutdown only\n"
         << "  --min-free-gib GIB        Stop raw/ffv1 recording below this free space (default: 2)\n"
+        << "  --mpp-qp QP               MPP H.265 fixed QP 0-51 (default: 10)\n"
         << "  -h, --help                Show this help\n";
 }
 
@@ -112,6 +117,8 @@ CliOptions parse_cli(int argc, char** argv) {
             options.capture.data_sync_interval_seconds = std::stod(require_value());
         } else if (argument == "--min-free-gib") {
             options.minimum_free_gib = std::stod(require_value());
+        } else if (argument == "--mpp-qp") {
+            options.capture.mpp_fixed_qp = static_cast<std::uint32_t>(std::stoul(require_value()));
         } else if (argument == "-h" || argument == "--help") {
             print_usage(argv[0]);
             std::exit(EXIT_SUCCESS);
@@ -125,7 +132,7 @@ CliOptions parse_cli(int argc, char** argv) {
     if (options.duration_seconds < 0.0 || options.status_interval_seconds <= 0.0 ||
         options.capture.data_sync_interval_seconds < 0.0 || options.capture.preview_fps < 0.0 ||
         options.minimum_free_gib < 0.0 || options.capture.vio_frame_slots < 2U ||
-        options.capture.vio_imu_slots < 2U) {
+        options.capture.vio_imu_slots < 2U || options.capture.mpp_fixed_qp > 51U) {
         throw std::runtime_error("time values must be non-negative (status interval > 0)");
     }
     return options;

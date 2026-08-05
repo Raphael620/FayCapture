@@ -1,0 +1,82 @@
+%YAML:1.0
+---
+# FaysSense FS-VI80-S80C factory calibration
+# Serial: 3500000262160090
+# Dumped by VIKit SDK 3.9.0 on 2026-08-05.
+# Intrinsics are calibrated at 640x400 and scale linearly for 1280x800 capture.
+image_width: 640
+image_height: 400
+
+camera_matrix_left: !!opencv-matrix
+  rows: 3
+  cols: 3
+  dt: d
+  data: [234.349975585937500, 0, 321.374664306640625,
+         0, 234.511230468750000, 202.599258422851562,
+         0, 0, 1]
+distortion_coefficients_left: !!opencv-matrix
+  rows: 1
+  cols: 4
+  dt: d
+  data: [0.062240697443485, 0.010494762100279, -0.001725372159854, -0.000091438247182]
+
+camera_matrix_right: !!opencv-matrix
+  rows: 3
+  cols: 3
+  dt: d
+  data: [229.863327026367188, 0, 319.603912353515625,
+         0, 229.960281372070312, 216.964431762695312,
+         0, 0, 1]
+distortion_coefficients_right: !!opencv-matrix
+  rows: 1
+  cols: 4
+  dt: d
+  data: [0.156140625476837, -0.201717853546143, 0.182765811681747, -0.054847557097673]
+
+# p_cam1 = R * p_cam0 + T
+R: !!opencv-matrix
+  rows: 3
+  cols: 3
+  dt: d
+  data: [0.999815762042999, 0.004492666106671, 0.018674852326512,
+         -0.004501697607338, 0.999990046024323, 0.000441660376964,
+         -0.018672676756978, -0.000525659066625, 0.999825537204742]
+T: !!opencv-matrix
+  rows: 3
+  cols: 1
+  dt: d
+  data: [-0.080513551831245, -0.000578602834139, 0.001053353073075]
+
+distortion_model: "KANNALA_BRANDT"
+
+# SDK convention: p_camera = T_camera_imu * p_imu
+T_imu_cam0: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: d
+  data: [-0.999778389930725, 0.012238752096891, -0.017138501629233, -0.004499515518546,
+         -0.013007190078497, -0.998881340026855, 0.045467607676983, 0.014439199119806,
+         -0.016562858596444, 0.045680448412895, 0.998818814754486, -0.014182223007083,
+         0, 0, 0, 1]
+T_imu_cam1: !!opencv-matrix
+  rows: 4
+  cols: 4
+  dt: d
+  data: [-0.999961614608765, 0.008601929992437, 0.001721723587252, -0.085212215781212,
+         -0.008513672277331, -0.998905897140503, 0.045985437929630, 0.013874444179237,
+         0.002115403302014, 0.045969009399414, 0.998940646648407, -0.013049967586994,
+         0, 0, 0, 1]
+
+# SDK definition: timeshift = t_imu - t_camera.
+timeshift_cam0_imu: 0.001012035878375
+timeshift_cam1_imu: 0.000994931207970
+
+# The 3.9.0 API returned invalid finite garbage for noise fields on this firmware,
+# so use conservative defaults from the same sensor family until Allan analysis.
+imu:
+  accelerometer_noise_density: 0.00718758
+  accelerometer_random_walk: 7.16249e-05
+  gyroscope_noise_density: 0.000806374
+  gyroscope_random_walk: 8.27197e-06
+  update_rate: 1035
+...

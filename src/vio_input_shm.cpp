@@ -86,8 +86,10 @@ bool VioInputPublisher::open(std::string& error) {
 }
 
 void VioInputPublisher::publish_frame(const FrameSlot& source) noexcept {
-    if (header_ == nullptr || source.metadata.channels != 1U || source.metadata.width == 0U ||
-        source.metadata.height < 2U || source.metadata.step < source.metadata.width) {
+    const std::uint32_t channels = source.metadata.channels;
+    if (header_ == nullptr || (channels != 1U && channels != 3U) ||
+        source.metadata.width == 0U || source.metadata.height < 2U ||
+        source.metadata.step < source.metadata.width * channels) {
         frames_rejected_.fetch_add(1U, std::memory_order_relaxed);
         return;
     }
@@ -117,7 +119,18 @@ void VioInputPublisher::publish_frame(const FrameSlot& source) noexcept {
             auto* output_row = destination +
                 static_cast<std::size_t>(eye * eye_height_ + y) * image_width_;
             for (std::uint32_t x = 0; x < image_width_; ++x) {
-                output_row[x] = input_row[(x * source.metadata.width) / image_width_];
+                const std::uint32_t source_x = (x * source.metadata.width) / image_width_;
+                if (channels == 1U) {
+                    output_row[x] = input_row[source_x];
+                } else {
+                    const auto* pixel = input_row + static_cast<std::size_t>(source_x) * 3U;
+                    const bool rgb = source.metadata.encoding == AIE_RGB8;
+                    const std::uint32_t red = rgb ? pixel[0] : pixel[2];
+                    const std::uint32_t green = pixel[1];
+                    const std::uint32_t blue = rgb ? pixel[2] : pixel[0];
+                    output_row[x] = static_cast<std::uint8_t>(
+                        (77U * red + 150U * green + 29U * blue + 128U) >> 8U);
+                }
             }
         }
     }

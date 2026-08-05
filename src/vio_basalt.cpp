@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
         auto optical_flow = basalt::OpticalFlowFactory::getOpticalFlow(config, calibration);
         optical_flow->start();
         auto vio = basalt::VioEstimatorFactory::getVioEstimator(
-            config, calibration, basalt::constants::g, true, false);
+            config, calibration, basalt::constants::g, true, true);
         vio->initialize(Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
         tbb::concurrent_bounded_queue<basalt::PoseVelBiasState<double>::Ptr> states;
         states.set_capacity(128);

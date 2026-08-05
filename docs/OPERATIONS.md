@@ -8,7 +8,7 @@
 采集与预览必须使用同一共享内存名称；先启动采集，再启动预览。`preview` 是默认模式，完全不写盘。
 
 ```bash
-./build/fay_capture --config config/fays_vikit_rk3588.yaml \
+taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
   --mode preview --duration 0 \
   --preview-shm /fay_capture_preview --preview-fps 10 \
   --vio-shm /fay_capture_vio
@@ -41,8 +41,8 @@
 ### FFV1 无损视频
 
 ```bash
-./build/fay_capture --config config/fays_vikit_rk3588.yaml \
-  --mode ffv1 --output /home/admin/captures --duration 60 --min-free-gib 4
+taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
+  --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
 ```
 
 FFV1 依赖系统 `ffmpeg`。视频编码在线程/子进程中执行；编码性能不足时只会丢弃视频消费者帧，
@@ -56,6 +56,7 @@ FFV1 依赖系统 `ffmpeg`。视频编码在线程/子进程中执行；编码�
 | `capture_config.yaml` | 是 | 是 | 本次配置快照 |
 | `stereo.bin` | 是 | 否 | 每帧含 `ImageRecordHeader` 的原始拼接双目图像 |
 | `stereo_ffv1.mkv` | 否 | 是 | 无损灰度双目拼接视频 |
+| `stereo_h265.mkv` | 否 | 是 | RK3588 MPP H.265 近无损彩色双目拼接视频 |
 | `imu.bin` | 是 | 是 | 固定长度 `ImuRecord` 序列 |
 | `frames.csv` / `video_frames.csv` | 是 | 是 | 帧时间戳、图像属性和索引 |
 | `sync.csv` | 是 | 是 | 每帧对应的 IMU 序号区间 |
@@ -81,7 +82,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/admin/basalt-monado
 cmake --build build --target fay_vio_basalt --parallel 1
 
-./build/fay_vio_basalt --shm /fay_capture_vio \
+taskset -c 6,7 ./build/fay_vio_basalt --shm /fay_capture_vio \
   --calib config/fays_basalt_calib.json --config config/basalt_realtime.json \
   --trajectory /tmp/fay_basalt_trajectory.csv --status /tmp/fay_basalt_status.json
 ```
@@ -133,6 +134,8 @@ SAD 双目匹配和 PnP-RANSAC。它资源占用低，但没有滑窗 BA、闭�
 
 - RK3588 构建时使用 `--parallel 1`，最多 2；ORB-SLAM3 的无约束并发构建可能耗尽内存。
 - 同一时刻仅启动一个 `fay_vio_*` 进程。停止算法用 `Ctrl+C` 或 `SIGTERM`，不需要停止采集和预览。
+- NanoPi-M6 联合运行时：采集/MPP 使用 CPU 4–5，Basalt 使用 6–7，Hand 的 CPU 侧使用 0–3；
+  可直接使用 `scripts/run_rk3588_pipeline.sh`，或手工用 `taskset` 保持该分配。
 - `raw` / `ffv1` 消耗较快；开始长录制前先检查 `df -h` 和 `--min-free-gib`。
 - `scripts/tune_rk3588_runtime.sh` 仅用于临时 USB 缓冲 / DDR governor 调优，不写开机配置；应用前先了解
   当前系统策略。

@@ -147,3 +147,21 @@
   ELF 依赖明确包含 `libft602.so`，因此运行 SDK、设备控制、ROM/标定读取仍需安装 FT602 运行库。
 - V4L2 帧不自动提供 SDK `AtrakImage`/`AtrakIMU` 的应用层拆分、工厂标定和统一硬件纳秒时间语义；
   直接 V4L2 适合低层实验，当前高同步 VIO 仍以 SDK 链路为可靠基线。
+## 2026-08-05：S80C 标定、Basalt 精简构建与 RK3588 联合压测
+
+- 依据 FriendlyElec NPU 文档核对板端环境：RKNN Runtime 2.3.0、RKNPU 驱动 0.9.8；NPU 默认频率
+  1 GHz。RKNN C++ Hand Tracker 继续使用 detector/core 0 与 landmark/core 1，未与 Basalt 共享进程。
+- 当前设备确认是 FS-VI80-S80C，序列号 `3500000262160090`；旧 S80M 标定不再使用。Basalt 使用当前
+  S80C 的 KB4 标定和 `cam_time_offset_ns=1003484`。SDK 3.9.0 返回的 IMU 噪声 ABI 字段仍标记为无效，
+  算法配置暂用同系列 IMU 的保守参数。
+- 板端补入 Sophus 1.24.6，启用 Basalt 内置 Sophus，并修复旧 `basalt-headers` 对 CMake ALIAS 目标的
+  处理。仅生成 `basalt_internal` 和无 GUI `libbasalt.so`，未启用 Pangolin、SLAM 地图或回环模块；
+  `fay_vio_basalt` 只请求 double 实例。
+- S80C 静止实测约 25 秒：588 个连续位姿、0 输入跳帧，Basalt 延迟 EWMA 63.7 ms，位置最大漂移约
+  3.0 mm；采集端 589 帧、25258 IMU，零软件丢弃和时间戳回退。
+- 未固定 CPU 亲和性时，MPP+Basalt+RKNN 联合约 2 分钟仍无软件队列丢帧，但出现 54 个上游图像
+  120 ms 时间间隔和 1 条 IMU 回退。固定亲和性为采集/MPP=`4,5`、Basalt=`6,7`、Hand CPU=`0-3`
+  后，60 秒联合测试得到 1470 帧、59137 IMU、0 时间缺口、0 丢帧、Basalt 0 跳帧，MPP 编码帧数
+  1470，session 状态为 complete。该分配已固化到 `scripts/run_rk3588_pipeline.sh`。
+- SDK 停止阶段仍可能输出 `stereo rgb output buffer is nullptr`，但当前 Release、gdb、UBSAN 启停
+  测试均正常退出；后续长稳测试继续保留该日志和进程退出码监控。

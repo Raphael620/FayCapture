@@ -75,12 +75,15 @@ cmake --build build --parallel 1
 ## 采集模式与存储
 
 `fay_capture` 默认使用 `preview`，**不会创建会话目录或写入图像、IMU 和索引文件**。
+RK3588 上推荐使用 `scripts/run_rk3588_pipeline.sh` 启动多进程采集；它会把 VIO 和 Hand
+结果复制到同一个会话目录，并应用已实测的 CPU 亲和性。
 
 | 模式 | 用途 | 输出 |
 | --- | --- | --- |
 | `preview` | 实时预览 / VIO | 不落盘 |
 | `raw` | 算法复现、离线调试 | 原始双目帧、IMU、时间索引 |
 | `ffv1` | 节省空间的无损记录 | FFV1 Matroska 视频、IMU、时间索引 |
+| `mpp` | RK3588 高性能近无损记录 | MPP H.265 Matroska 视频、IMU、时间索引 |
 
 原始记录约为 48.8 MB/s（约 171 GiB/h），因此应优先选择 `preview` 或 `ffv1`。`raw`、`ffv1`
 在剩余空间低于 2 GiB 时会正常停止；阈值可由 `--min-free-gib` 修改。
@@ -88,7 +91,14 @@ cmake --build build --parallel 1
 ```bash
 # 录制 60 秒无损 FFV1；要求系统安装 ffmpeg
 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
-  --mode ffv1 --output /home/admin/captures --duration 60 --min-free-gib 4
+  --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
+```
+
+推荐的联合启动方式：
+
+```bash
+FAY_OUTPUT_ROOT=/media/pi/captures FAY_MODE=mpp \
+  FAY_ENABLE_PREVIEW=1 scripts/run_rk3588_pipeline.sh
 ```
 
 会话目录、二进制格式、完整性检查和导出工具见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
@@ -101,18 +111,20 @@ VIO 是独立进程，采集程序启动时传入 `--vio-shm /fay_capture_vio` �
 
 | 后端 | 状态 | 适用性 | RK3588 实测摘要 |
 | --- | --- | --- | --- |
-| Basalt | 推荐基线 | 原生 KB4 鱼眼、双目 + IMU 滑窗 | 25 FPS 输入无跳帧；状态端到端等待约 79–81 ms |
+| Basalt | 推荐基线 | 原生 KB4 鱼眼、双目 + IMU 滑窗 | 640×400/目；亲和性固定后 25 FPS 输入无跳帧，状态端到端等待约 65 ms |
 | ORB-SLAM3 | 实验性 | 有成熟地图/重定位能力，但当前任务不需要 | 高负载、内存约 600–950 MiB，初始化与跟踪不稳定 |
 | LK-PnP | 实验性对照 | 低资源双目惯导里程计 | 约 25 FPS、约 20–25 ms/帧；无 BA、闭环或重定位，存在漂移 |
 
 ### Basalt（推荐）
 
-构建 Basalt 适配器需要板端已有 Basalt/Monado 源码：
+构建 Basalt 适配器需要板端已有 Basalt 源码，并将 `basalt-headers` 的 Sophus 依赖固定为
+Sophus 1.24.6、打开 `BASALT_BUILTIN_SOPHUS=ON`。本项目只构建 `basalt_internal` 和无 GUI
+共享库，不启用 Pangolin、回环或地图模块：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DFAYS_SDK_ROOT=/home/admin/FaysSense_VI_Kit_Release-v3.9.0 \
-  -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/admin/basalt-monado
+  -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/pi/basalt-rk
 cmake --build build --target fay_vio_basalt --parallel 1
 ```
 
@@ -125,7 +137,7 @@ python3 tools/export_basalt_calib.py calibration/stereo_calib.yaml config/fays_b
 运行时将轨迹和状态传给预览服务：
 
 ```bash
-./build/fay_vio_basalt --shm /fay_capture_vio \
+taskset -c 6,7 ./build/fay_vio_basalt --shm /fay_capture_vio \
   --calib config/fays_basalt_calib.json --config config/basalt_realtime.json \
   --trajectory /tmp/fay_basalt_trajectory.csv --status /tmp/fay_basalt_status.json
 
@@ -152,9 +164,11 @@ tools/        会话检查、数据导出、标定转换和上游补丁工具
 
 ## 已验证的目标板配置
 
-- RK3588 / aarch64，FaysSense VIKit SDK 3.9.0。
+- RK3588 / aarch64，FaysSense VIKit SDK 3.9.0；RKNN Runtime 2.3.0，RKNPU 驱动 0.9.8。
 - 双目单目分辨率 1280×800，25 FPS；VIO 输入为每目 640×400。
-- IMU 约 1035 Hz。图像和 IMU 采用 SDK 硬件纳秒时间戳；工厂标定的平均相机–IMU 偏移为 −3.809 ms。
+- IMU 约 1000 Hz。图像和 IMU 采用 SDK 硬件纳秒时间戳；当前 S80C 工厂标定的 Basalt 相机时间偏移为
+  +1.003484 ms。运行联合算法时必须使用 `taskset` 或本目录启动脚本固定 CPU 亲和性；实测未固定时
+  会出现上游图像时间戳 120 ms 间隔，固定后 60 秒联合测试为 0 次。
 
 真实硬件上仍偶发约 80 ms 的上游相机时间戳间隔；SDK 帧序号连续、采集管线未见丢弃。长时运行前应
 检查磁盘容量、温度、时间戳间隙与 `fay_capture` 的统计输出。
