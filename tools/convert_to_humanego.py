@@ -173,6 +173,22 @@ def load_vio(path):
     return result
 
 
+def load_imu(path):
+    result = []
+    if not path.is_file():
+        return result
+    for row in read_csv_rows(path):
+        try:
+            ts = int(float(row.get("sensor_timestamp_ns", 0)))
+            if ts:
+                row["_ts"] = ts
+                result.append(row)
+        except (TypeError, ValueError):
+            continue
+    result.sort(key=lambda row: row["_ts"])
+    return result
+
+
 def load_hands(path):
     result = []
     if not path.is_file():
@@ -312,8 +328,10 @@ def convert(args):
 
         metadata, camera, k, c2d, t_cam_from_imu = camera_metadata(session, width, height)
         vio = load_vio(session / "vio.csv")
+        imu = load_imu(session / "imu.csv")
         hands = load_hands(session / "hands.jsonl")
         vio_ts = [row["_ts"] for row in vio]
+        imu_ts = [row["_ts"] for row in imu]
         hand_ts = [row["_ts"] for row in hands]
         if not vio:
             print("warning: vio.csv missing/empty; camera poses will use identity", file=sys.stderr)
@@ -328,7 +346,7 @@ def convert(args):
                 fps = (count - 1) * 1.0e9 / (last_ts - first_ts)
         first_pose = None
         stats = {"session": str(session), "video": video_name, "frames": 0,
-                 "hands_frames": 0, "vio_frames": 0, "camera": args.camera}
+                 "hands_frames": 0, "vio_frames": 0, "imu_frames": 0, "camera": args.camera}
 
         for index, (row, image_path) in enumerate(zip(frame_rows, image_paths[:count])):
             frame_dir = all_data / ("%06d" % index)
@@ -344,6 +362,9 @@ def convert(args):
             else:
                 t_w_i = identity()
             t_w_c = mat_mul(t_w_i, c2d)
+            imu_row = nearest(imu, imu_ts, ts)
+            if imu_row is not None:
+                stats["imu_frames"] += 1
             if first_pose is None:
                 first_pose = t_w_c
             pose_delta = mat_mul(mat_inverse_rigid(first_pose), t_w_c)
@@ -408,6 +429,13 @@ def convert(args):
                          "delta_t_world": [pose_delta[i][3] for i in range(3)], "delta_rpy_deg": delta_rpy,
                          "linear_speed_mps": 0.0, "angular_speed_rps": 0.0,
                          "yaw_unwrapped_deg": rpy[2]}
+            if imu_row is not None:
+                slam_json["imu"] = {
+                    "timestamp_ns": int(imu_row["_ts"]),
+                    "stream_sequence": integer(imu_row, "stream_sequence"),
+                    "gyro": [number(imu_row, key) for key in ("gx", "gy", "gz")],
+                    "accel": [number(imu_row, key) for key in ("ax", "ay", "az")],
+                }
             (frame_dir / "aria_slam.json").write_text(json.dumps(slam_json, indent=2), encoding="utf-8")
             (frame_dir / "aria_phases.json").write_text(
                 json.dumps({"idx": index, "ts": ts, "mode": 2, "phase": "Manipulation"}, indent=2),
@@ -427,6 +455,7 @@ def convert(args):
             (frame_dir / "training_data.json").write_text(json.dumps(training, indent=2), encoding="utf-8")
             stats["frames"] += 1
 
+        shutil.copyfile(session / "imu.csv", output / "source_imu.csv")
         (output / "preprocess" / "aria_cam_rgb_config.json").write_text(
             json.dumps({"total_frames": count, "fps": fps, "first_ts": integer(frame_rows[0], "sensor_timestamp_ns"),
                         "h": height, "w": width, "k": k,
@@ -435,7 +464,7 @@ def convert(args):
         summary = {"format": "HumanEgo per-frame documents", "source_session": str(session),
                    "source_video": video_name, "camera": args.camera,
                    "source_image_space": "source_fisheye", "stats": stats,
-                   "notes": ["VIO pose is matched by sensor timestamp.",
+                   "notes": ["VIO and nearest IMU samples are matched by sensor timestamp.",
                               "Hand landmarks are direct stereo points in camera0 and transformed with VIO c2w.",
                               "No HumanEgo model preprocessing was run."]}
         (output / "conversion_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
