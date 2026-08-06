@@ -14,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -27,6 +28,7 @@
 
 #include "fay_capture/preview_shm.hpp"
 #include "fay_capture/rknn_model.hpp"
+#include "fay_capture/stereo_rectifier.hpp"
 
 namespace {
 
@@ -47,15 +49,6 @@ struct Options {
     float detector_threshold = 0.40F;
     float presence_threshold = 0.45F;
     std::uint32_t detector_interval = 5U;
-};
-
-struct StereoCalibration {
-    std::array<cv::Matx33d, 2> camera_matrix{};
-    std::array<cv::Vec4d, 2> distortion{};
-    cv::Matx33d rotation_right_from_left = cv::Matx33d::eye();
-    cv::Vec3d translation_right_from_left{};
-    int calibration_width = 0;
-    int calibration_height = 0;
 };
 
 struct Letterbox {
@@ -84,6 +77,7 @@ struct Hand2d {
 };
 
 struct HandPerformance {
+    double rectification_ms = 0.0;
     double detector_ms = 0.0;
     double landmark_ms = 0.0;
     double geometry_ms = 0.0;
@@ -106,6 +100,10 @@ struct StereoHand {
     double shape_error_m = std::numeric_limits<double>::infinity();
     double model_span_m = 0.0;
     double cost = 0.0;
+    double right_hand_score = 0.5;
+    std::uint32_t track_id = 0U;
+    bool right_handed = false;
+    bool shape_valid = false;
     bool model_fitted = false;
 };
 
@@ -150,69 +148,6 @@ Options parse_options(int argc, char** argv) {
         throw std::runtime_error("models, calibration, and valid thresholds are required");
     }
     return options;
-}
-
-cv::Matx33d read_matrix3(const cv::FileStorage& storage, const char* name) {
-    cv::Mat matrix;
-    storage[name] >> matrix;
-    if (matrix.rows != 3 || matrix.cols != 3) {
-        throw std::runtime_error(std::string("invalid calibration matrix: ") + name);
-    }
-    cv::Mat converted;
-    matrix.convertTo(converted, CV_64F);
-    cv::Matx33d result{};
-    std::memcpy(result.val, converted.ptr<double>(), 9U * sizeof(double));
-    return result;
-}
-
-cv::Vec4d read_distortion(const cv::FileStorage& storage, const char* name) {
-    cv::Mat matrix;
-    storage[name] >> matrix;
-    if (matrix.total() != 4U) {
-        throw std::runtime_error(std::string("invalid distortion vector: ") + name);
-    }
-    cv::Mat converted;
-    matrix.reshape(1, 1).convertTo(converted, CV_64F);
-    return {converted.at<double>(0, 0), converted.at<double>(0, 1),
-            converted.at<double>(0, 2), converted.at<double>(0, 3)};
-}
-
-StereoCalibration load_calibration(const std::filesystem::path& path) {
-    cv::FileStorage storage(path.string(), cv::FileStorage::READ);
-    if (!storage.isOpened()) throw std::runtime_error("cannot open calibration: " + path.string());
-    StereoCalibration calibration;
-    calibration.calibration_width = static_cast<int>(storage["image_width"]);
-    calibration.calibration_height = static_cast<int>(storage["image_height"]);
-    calibration.camera_matrix[0] = read_matrix3(storage, "camera_matrix_left");
-    calibration.camera_matrix[1] = read_matrix3(storage, "camera_matrix_right");
-    calibration.distortion[0] = read_distortion(storage, "distortion_coefficients_left");
-    calibration.distortion[1] = read_distortion(storage, "distortion_coefficients_right");
-    calibration.rotation_right_from_left = read_matrix3(storage, "R");
-    cv::Mat translation;
-    storage["T"] >> translation;
-    cv::Mat converted;
-    translation.reshape(1, 3).convertTo(converted, CV_64F);
-    if (converted.total() != 3U || calibration.calibration_width <= 0 ||
-        calibration.calibration_height <= 0) {
-        throw std::runtime_error("invalid stereo calibration dimensions");
-    }
-    calibration.translation_right_from_left = {
-        converted.at<double>(0), converted.at<double>(1), converted.at<double>(2)};
-    return calibration;
-}
-
-StereoCalibration scaled_calibration(StereoCalibration calibration, int width, int height) {
-    const double scale_x = static_cast<double>(width) / calibration.calibration_width;
-    const double scale_y = static_cast<double>(height) / calibration.calibration_height;
-    for (auto& matrix : calibration.camera_matrix) {
-        matrix(0, 0) *= scale_x;
-        matrix(0, 2) *= scale_x;
-        matrix(1, 1) *= scale_y;
-        matrix(1, 2) *= scale_y;
-    }
-    calibration.calibration_width = width;
-    calibration.calibration_height = height;
-    return calibration;
 }
 
 Letterbox letterbox_rgb(const cv::Mat& bgr, int width, int height) {
@@ -421,17 +356,66 @@ std::vector<PalmRegion> tracked_regions(const std::vector<Hand2d>& hands,
     return regions;
 }
 
+bool plausible_model_shape(const std::array<cv::Vec3f, 21>& points, double& span) {
+    for (const cv::Vec3f& point : points) {
+        if (!std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+            !std::isfinite(point[2])) {
+            return false;
+        }
+    }
+    span = cv::norm(points[12] - points[0]);
+    // The model is expected to be in metres. Keep this deliberately broad;
+    // the stronger, camera-space gate below handles stereo-specific failures.
+    if (span < 0.03 || span > 0.50) return false;
+    double maximum_radius = 0.0;
+    for (const cv::Vec3f& point : points) {
+        maximum_radius = std::max(maximum_radius, cv::norm(point - points[0]));
+    }
+    if (maximum_radius > span * 2.25) return false;
+    const double palm_width = cv::norm(points[5] - points[17]);
+    if (palm_width < span * 0.10 || palm_width > span * 1.60) return false;
+    constexpr std::array<std::pair<std::size_t, std::size_t>, 20> bones{{
+        {0U, 1U}, {1U, 2U}, {2U, 3U}, {3U, 4U}, {0U, 5U}, {5U, 6U}, {6U, 7U},
+        {7U, 8U}, {5U, 9U}, {9U, 10U}, {10U, 11U}, {11U, 12U}, {9U, 13U},
+        {13U, 14U}, {14U, 15U}, {15U, 16U}, {13U, 17U}, {17U, 18U},
+        {18U, 19U}, {19U, 20U}}};
+    for (const auto [first, second] : bones) {
+        const double length = cv::norm(points[first] - points[second]);
+        if (length < span * 0.002 || length > span * 0.95) return false;
+    }
+    return true;
+}
+
+bool plausible_camera_shape(const StereoHand& hand) {
+    if (hand.valid_count != 21U) return false;
+    const cv::Vec3d wrist = hand.points[0];
+    const double span = cv::norm(hand.points[12] - wrist);
+    if (span < 0.08 || span > 0.32) return false;
+    double maximum_radius = 0.0;
+    for (const cv::Vec3d& point : hand.points) {
+        if (!std::isfinite(point[0]) || !std::isfinite(point[1]) ||
+            !std::isfinite(point[2])) return false;
+        maximum_radius = std::max(maximum_radius, cv::norm(point - wrist));
+    }
+    if (maximum_radius > 0.48) return false;
+    const double palm_width = cv::norm(hand.points[5] - hand.points[17]);
+    return palm_width >= 0.015 && palm_width <= 0.24;
+}
+
 StereoHand triangulate(const Hand2d& left, const Hand2d& right,
-                       const StereoCalibration& calibration,
+                       const fay_capture::StereoRectifier& rectifier,
                        std::size_t left_index, std::size_t right_index) {
     std::vector<cv::Point2f> left_pixels(left.points.begin(), left.points.end());
     std::vector<cv::Point2f> right_pixels(right.points.begin(), right.points.end());
-    std::vector<cv::Point2f> left_normalized;
-    std::vector<cv::Point2f> right_normalized;
-    cv::fisheye::undistortPoints(left_pixels, left_normalized,
-                                 calibration.camera_matrix[0], calibration.distortion[0]);
-    cv::fisheye::undistortPoints(right_pixels, right_normalized,
-                                 calibration.camera_matrix[1], calibration.distortion[1]);
+    const auto& calibration = rectifier.calibration();
+    const cv::Matx33d& left_rectified_camera =
+        rectifier.left_rectified_camera_matrix();
+    const cv::Matx33d& right_rectified_camera =
+        rectifier.right_rectified_camera_matrix();
+    const cv::Matx33d& left_from_rectified =
+        rectifier.left_rectification_rotation().t();
+    const cv::Matx33d& right_from_rectified =
+        rectifier.right_rectification_rotation().t();
     StereoHand result;
     result.left_index = left_index;
     result.right_index = right_index;
@@ -440,9 +424,19 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
         -(right_to_left * calibration.translation_right_from_left);
     double error_sum = 0.0;
     for (std::size_t index = 0; index < result.points.size(); ++index) {
-        cv::Vec3d left_ray{left_normalized[index].x, left_normalized[index].y, 1.0};
+        const cv::Vec3d left_rectified_ray{
+            (left_pixels[index].x - left_rectified_camera(0, 2)) /
+                left_rectified_camera(0, 0),
+            (left_pixels[index].y - left_rectified_camera(1, 2)) /
+                left_rectified_camera(1, 1), 1.0};
+        const cv::Vec3d right_rectified_ray{
+            (right_pixels[index].x - right_rectified_camera(0, 2)) /
+                right_rectified_camera(0, 0),
+            (right_pixels[index].y - right_rectified_camera(1, 2)) /
+                right_rectified_camera(1, 1), 1.0};
+        cv::Vec3d left_ray = left_from_rectified * left_rectified_ray;
         cv::Vec3d right_ray = right_to_left *
-            cv::Vec3d{right_normalized[index].x, right_normalized[index].y, 1.0};
+            (right_from_rectified * right_rectified_ray);
         left_ray /= cv::norm(left_ray);
         right_ray /= cv::norm(right_ray);
         const cv::Vec3d w0 = -right_origin_left;
@@ -475,13 +469,14 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                                   ? std::numeric_limits<double>::infinity()
                                   : error_sum / static_cast<double>(result.stereo_valid_count);
 
-    // MediaPipe's world-landmark output is a coherent local hand model. Solve its pose
-    // against the undistorted left image, then use robust stereo palm depth only to
-    // anchor translation. This avoids the severe per-joint depth noise of direct stereo.
+    // The landmark model is a coherent local hand model. Solve its pose against
+    // the rectified left image, then convert the result back to the original left
+    // optical frame. This keeps the JSON/VIO coordinate convention unchanged.
     const cv::Vec3f model_wrist = left.world_points[0];
-    const double raw_model_span = cv::norm(left.world_points[12] - model_wrist);
+    double raw_model_span = 0.0;
+    const bool model_shape_valid = plausible_model_shape(left.world_points, raw_model_span);
     result.model_span_m = raw_model_span;
-    if (raw_model_span > 1e-5 && result.stereo_valid_count >= 5U) {
+    if (model_shape_valid && result.stereo_valid_count >= 5U) {
         const double model_scale = 0.18 / raw_model_span;
         std::vector<cv::Point3f> object_points;
         object_points.reserve(21U);
@@ -493,7 +488,7 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
         }
         cv::Vec3d rotation_vector{};
         cv::Vec3d translation_vector{};
-        if (cv::solvePnP(object_points, left_normalized, cv::Matx33d::eye(), cv::noArray(),
+        if (cv::solvePnP(object_points, left_pixels, left_rectified_camera, cv::noArray(),
                          rotation_vector, translation_vector, false, cv::SOLVEPNP_ITERATIVE) &&
             translation_vector[2] > 0.05) {
             cv::Matx33d model_rotation;
@@ -501,8 +496,10 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
             std::array<cv::Vec3d, 21> model_points{};
             for (std::size_t index = 0; index < model_points.size(); ++index) {
                 const cv::Point3f& point = object_points[index];
-                model_points[index] = model_rotation * cv::Vec3d{point.x, point.y, point.z} +
-                                      translation_vector;
+                const cv::Vec3d rectified_point =
+                    model_rotation * cv::Vec3d{point.x, point.y, point.z} +
+                    translation_vector;
+                model_points[index] = left_from_rectified * rectified_point;
             }
             std::array<std::vector<double>, 3> translation_samples;
             constexpr std::array<std::size_t, 5> palm_indices{0U, 5U, 9U, 13U, 17U};
@@ -540,7 +537,7 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                 // Prefer the coherent landmark-model shape when it agrees with the
                 // stereo rays.  A failed model fit must not discard an otherwise
                 // complete and geometrically sound 21-point stereo reconstruction.
-                if (result.shape_error_m < 0.12) {
+                if (result.shape_error_m < 0.07) {
                     result.points = model_points;
                     result.valid.fill(true);
                     result.valid_count = result.points.size();
@@ -549,9 +546,13 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
             }
         }
     }
+    result.shape_valid = model_shape_valid && plausible_camera_shape(result);
     const double handedness_penalty =
-        std::abs(left.right_hand_score - right.right_hand_score) > 0.6F ? 0.03 : 0.0;
+        std::abs(left.right_hand_score - right.right_hand_score) > 0.35F ? 0.08 : 0.0;
     const double shape_cost = result.model_fitted ? result.shape_error_m : 0.05;
+    result.right_hand_score =
+        0.5 * (static_cast<double>(left.right_hand_score) +
+               static_cast<double>(right.right_hand_score));
     result.cost = result.mean_ray_error_m + shape_cost + handedness_penalty +
                   static_cast<double>(21U - result.stereo_valid_count) * 0.003;
     return result;
@@ -559,17 +560,17 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
 
 std::vector<StereoHand> pair_hands(const std::vector<Hand2d>& left,
                                    const std::vector<Hand2d>& right,
-                                   const StereoCalibration& calibration) {
+                                   const fay_capture::StereoRectifier& rectifier) {
     std::vector<StereoHand> candidates;
     for (std::size_t left_index = 0; left_index < left.size(); ++left_index) {
         for (std::size_t right_index = 0; right_index < right.size(); ++right_index) {
-            StereoHand candidate = triangulate(left[left_index], right[right_index], calibration,
+            StereoHand candidate = triangulate(left[left_index], right[right_index], rectifier,
                                                 left_index, right_index);
             const bool coherent_model = candidate.model_fitted &&
                                         candidate.stereo_valid_count >= 15U;
             const bool complete_direct_stereo = candidate.stereo_valid_count == 21U &&
-                                                candidate.mean_ray_error_m < 0.05;
-            if (candidate.valid_count == 21U &&
+                                                candidate.mean_ray_error_m < 0.04;
+            if (candidate.shape_valid && candidate.valid_count == 21U &&
                 (coherent_model || complete_direct_stereo)) {
                 candidates.push_back(candidate);
             }
@@ -591,21 +592,101 @@ std::vector<StereoHand> pair_hands(const std::vector<Hand2d>& left,
     return result;
 }
 
-void append_image_hands(std::ostringstream& out, const std::vector<Hand2d>& hands) {
+class HandednessStabilizer {
+public:
+    void update(std::vector<StereoHand>& hands, std::uint64_t sequence) {
+        std::array<bool, 2> used_tracks{};
+        for (StereoHand& hand : hands) {
+            const cv::Vec3d wrist = hand.points[0];
+            int best_track = -1;
+            double best_distance = 0.30;
+            for (std::size_t index = 0; index < tracks_.size(); ++index) {
+                if (used_tracks[index] || !tracks_[index].active ||
+                    sequence > tracks_[index].sequence + 30U) continue;
+                const double distance = cv::norm(wrist - tracks_[index].wrist);
+                if (distance < best_distance) {
+                    best_distance = distance;
+                    best_track = static_cast<int>(index);
+                }
+            }
+            if (best_track < 0) {
+                for (std::size_t index = 0; index < tracks_.size(); ++index) {
+                    if (!used_tracks[index] && !tracks_[index].active) {
+                        best_track = static_cast<int>(index);
+                        break;
+                    }
+                }
+            }
+            if (best_track < 0) best_track = 0;
+            Track& track = tracks_[static_cast<std::size_t>(best_track)];
+            if (!track.active || sequence > track.sequence + 30U) {
+                track.score = hand.right_hand_score;
+                track.right = track.score >= 0.5;
+            } else {
+                track.score = 0.82 * track.score + 0.18 * hand.right_hand_score;
+                // Hysteresis suppresses a single-eye/model flip without
+                // preventing a deliberate hand identity change.
+                if (track.right && track.score < 0.35) track.right = false;
+                if (!track.right && track.score > 0.65) track.right = true;
+            }
+            track.active = true;
+            track.wrist = wrist;
+            track.sequence = sequence;
+            used_tracks[static_cast<std::size_t>(best_track)] = true;
+            hand.track_id = static_cast<std::uint32_t>(best_track);
+            hand.right_hand_score = track.score;
+            hand.right_handed = track.right;
+        }
+        for (std::size_t index = 0; index < tracks_.size(); ++index) {
+            if (!used_tracks[index] && tracks_[index].active &&
+                sequence > tracks_[index].sequence + 30U) {
+                tracks_[index].active = false;
+            }
+        }
+    }
+
+private:
+    struct Track {
+        bool active = false;
+        bool right = false;
+        double score = 0.5;
+        cv::Vec3d wrist{};
+        std::uint64_t sequence = 0U;
+    };
+    std::array<Track, 2> tracks_{};
+};
+
+void append_image_hands(std::ostringstream& out, const std::vector<Hand2d>& hands,
+                        const std::vector<StereoHand>& stereo, bool left_eye,
+                        double display_scale) {
     out << '[';
     for (std::size_t hand_index = 0; hand_index < hands.size(); ++hand_index) {
         if (hand_index != 0U) out << ',';
         const Hand2d& hand = hands[hand_index];
+        const StereoHand* matched = nullptr;
+        for (const StereoHand& candidate : stereo) {
+            if ((left_eye && candidate.left_index == hand_index) ||
+                (!left_eye && candidate.right_index == hand_index)) {
+                matched = &candidate;
+                break;
+            }
+        }
+        const double right_hand_score = matched == nullptr
+            ? static_cast<double>(hand.right_hand_score)
+            : matched->right_hand_score;
         out << "{\"id\":" << hand_index << ",\"handedness\":\""
-            << (hand.right_hand_score >= 0.5F ? "right" : "left")
-            << "\",\"right_hand_score\":" << hand.right_hand_score
+            << (right_hand_score >= 0.5 ? "right" : "left")
+            << "\",\"right_hand_score\":" << right_hand_score
             << ",\"confidence\":" << std::min(hand.detector_score, hand.presence)
-            << ",\"box\":[" << hand.detector_box.x << ',' << hand.detector_box.y << ','
-            << hand.detector_box.width << ',' << hand.detector_box.height
+            << ",\"box\":[" << hand.detector_box.x * display_scale << ','
+            << hand.detector_box.y * display_scale << ','
+            << hand.detector_box.width * display_scale << ','
+            << hand.detector_box.height * display_scale
             << "],\"landmarks\":[";
         for (std::size_t point = 0; point < hand.points.size(); ++point) {
             if (point != 0U) out << ',';
-            out << '[' << hand.points[point].x << ',' << hand.points[point].y << ']';
+            out << '[' << hand.points[point].x * display_scale << ','
+                << hand.points[point].y * display_scale << ']';
         }
         out << "]}";
     }
@@ -616,16 +697,19 @@ std::string make_json(const fay_capture::PreviewFrame& frame,
                       const std::vector<Hand2d>& left, const std::vector<Hand2d>& right,
                       const std::vector<StereoHand>& stereo,
                       const HandPerformance& performance,
-                      std::uint64_t frames_skipped) {
+                      std::uint64_t frames_skipped, double display_scale) {
     std::ostringstream out;
-    out << std::setprecision(9) << "{\"schema_version\":2,\"coordinate_frame\":\"camera0\""
-        << ",\"units\":\"metres\",\"frame_sequence\":" << frame.metadata.stream_sequence
+    out << std::setprecision(9) << "{\"schema_version\":3,\"coordinate_frame\":\"camera0\""
+        << ",\"image_space\":\"stereo_rectified\",\"units\":\"metres\",\"frame_sequence\":" << frame.metadata.stream_sequence
         << ",\"sdk_sequence\":" << frame.metadata.sdk_sequence
         << ",\"image_width\":" << frame.metadata.width
         << ",\"eye_height\":" << frame.metadata.height / 2U
+        << ",\"processing_width\":" << frame.metadata.width / 2U
+        << ",\"processing_eye_height\":" << frame.metadata.height / 4U
         << ",\"image_timestamp_ns\":" << frame.metadata.sensor_timestamp_ns
         << ",\"processed_monotonic_ns\":" << fay_capture::monotonic_now_ns()
         << ",\"processing_ms\":" << performance.processing_ms
+        << ",\"rectification_ms\":" << performance.rectification_ms
         << ",\"detector_ms\":" << performance.detector_ms
         << ",\"landmark_ms\":" << performance.landmark_ms
         << ",\"geometry_ms\":" << performance.geometry_ms
@@ -638,17 +722,17 @@ std::string make_json(const fay_capture::PreviewFrame& frame,
         << ",\"detections_left\":" << left.size()
         << ",\"detections_right\":" << right.size()
         << ",\"image_hands\":{\"left\":";
-    append_image_hands(out, left);
+    append_image_hands(out, left, stereo, true, display_scale);
     out << ",\"right\":";
-    append_image_hands(out, right);
+    append_image_hands(out, right, stereo, false, display_scale);
     out << "},\"hands\":[";
     for (std::size_t hand_index = 0; hand_index < stereo.size(); ++hand_index) {
         if (hand_index != 0U) out << ',';
         const StereoHand& hand = stereo[hand_index];
         const Hand2d& left_hand = left[hand.left_index];
         out << "{\"id\":" << hand_index << ",\"model_handedness\":\""
-            << (left_hand.right_hand_score >= 0.5F ? "right" : "left")
-            << "\",\"right_hand_score\":" << left_hand.right_hand_score
+            << (hand.right_handed ? "right" : "left")
+            << "\",\"right_hand_score\":" << hand.right_hand_score
             << ",\"confidence\":" << std::min(left_hand.detector_score, left_hand.presence)
             << ",\"valid_points\":" << hand.valid_count
             << ",\"stereo_valid_points\":" << hand.stereo_valid_count
@@ -656,7 +740,10 @@ std::string make_json(const fay_capture::PreviewFrame& frame,
             << ",\"shape_error_m\":";
         if (std::isfinite(hand.shape_error_m)) out << hand.shape_error_m;
         else out << "null";
-        out << ",\"geometry_source\":\""
+        out << ",\"shape_valid\":" << (hand.shape_valid ? "true" : "false")
+            << ",\"track_id\":" << hand.track_id
+            << ",\"handedness\":\"" << (hand.right_handed ? "right" : "left")
+            << "\",\"geometry_source\":\""
             << (hand.model_fitted ? "stereo_anchored_model" : "direct_stereo") << '"'
             << ",\"model_span_raw\":" << hand.model_span_m << ",\"landmarks\":[";
         for (std::size_t point = 0; point < hand.points.size(); ++point) {
@@ -700,6 +787,10 @@ int main(int argc, char** argv) {
         fay_capture::PreviewReader reader(options.shm_name);
         std::string error;
         if (!reader.open(error)) throw std::runtime_error(error + "; start fay_capture first");
+        fay_capture::StereoRectifier rectifier;
+        if (!rectifier.load(options.calibration_path, error)) {
+            throw std::runtime_error(error);
+        }
         std::array<fay_capture::RknnModel, 2> detectors;
         std::array<fay_capture::RknnModel, 2> landmarks;
         if (!detectors[0].open(options.detector_path, RKNN_NPU_CORE_0, error) ||
@@ -714,7 +805,6 @@ int main(int argc, char** argv) {
             landmarks[1].input_width() != 224U || landmarks[1].input_height() != 224U) {
             throw std::runtime_error("unexpected RKNN model input dimensions");
         }
-        const StereoCalibration factory_calibration = load_calibration(options.calibration_path);
         std::ofstream recording;
         if (!options.output_path.empty()) {
             std::filesystem::create_directories(options.output_path.parent_path());
@@ -729,6 +819,7 @@ int main(int argc, char** argv) {
         double average_ms = 0.0;
         double rate_hz = 0.0;
         std::array<std::vector<PalmRegion>, 2> tracking_regions;
+        HandednessStabilizer handedness_stabilizer;
         std::uint32_t tracked_frames_since_detector = options.detector_interval;
         std::chrono::steady_clock::time_point last_completed;
         const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -771,7 +862,33 @@ int main(int argc, char** argv) {
                     bgr[eye] = eyes[eye];
                 }
             }
+            const int source_eye_width = bgr[0].cols;
+            const int source_eye_height = bgr[0].rows;
+            const cv::Size processing_size{
+                std::max(1, source_eye_width / 2),
+                std::max(1, source_eye_height / 2)};
+            cv::Mat processing_bgr[2];
+            for (int eye = 0; eye < 2; ++eye) {
+                cv::resize(bgr[eye], processing_bgr[eye], processing_size, 0.0, 0.0,
+                           cv::INTER_AREA);
+                bgr[eye] = processing_bgr[eye];
+            }
+            const double display_scale =
+                static_cast<double>(source_eye_width) / processing_size.width;
             HandPerformance performance;
+            cv::Mat rectified_bgr[2];
+            const auto rectification_started = std::chrono::steady_clock::now();
+            if (!rectifier.ready() &&
+                !rectifier.prepare({bgr[0].cols, bgr[0].rows}, error)) {
+                throw std::runtime_error(error);
+            }
+            if (!rectifier.rectify(bgr[0], bgr[1], rectified_bgr[0], rectified_bgr[1], error)) {
+                throw std::runtime_error(error);
+            }
+            performance.rectification_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - rectification_started).count();
+            bgr[0] = rectified_bgr[0];
+            bgr[1] = rectified_bgr[1];
             std::array<std::vector<PalmRegion>, 2> palms;
             const bool have_stereo_tracks = !tracking_regions[0].empty() &&
                                             !tracking_regions[1].empty();
@@ -825,10 +942,9 @@ int main(int argc, char** argv) {
             }
 
             const auto geometry_started = std::chrono::steady_clock::now();
-            const StereoCalibration calibration =
-                scaled_calibration(factory_calibration, stacked.cols, eye_height);
-            const std::vector<StereoHand> stereo =
-                pair_hands(image_hands[0], image_hands[1], calibration);
+            std::vector<StereoHand> stereo =
+                pair_hands(image_hands[0], image_hands[1], rectifier);
+            handedness_stabilizer.update(stereo, frame.metadata.stream_sequence);
             performance.geometry_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - geometry_started).count();
             const auto completed = std::chrono::steady_clock::now();
@@ -848,7 +964,7 @@ int main(int argc, char** argv) {
                                          : 0.95 * average_ms + 0.05 * performance.processing_ms;
             ++processed;
             const std::string payload = make_json(frame, image_hands[0], image_hands[1],
-                                                  stereo, performance, skipped);
+                                                  stereo, performance, skipped, display_scale);
             write_atomic(options.status_path, payload);
             if (recording.is_open()) {
                 recording << payload << '\n';
@@ -862,6 +978,7 @@ int main(int argc, char** argv) {
                           << " source=" << (performance.detector_ran ? "detect" : "track")
                           << " stereo=" << stereo.size() << " processing=" << std::fixed
                           << std::setprecision(1) << performance.processing_ms
+                          << " ms rectify=" << performance.rectification_ms
                           << " ms detector=" << performance.detector_ms
                           << " ms landmark=" << performance.landmark_ms
                           << " ms geometry=" << performance.geometry_ms

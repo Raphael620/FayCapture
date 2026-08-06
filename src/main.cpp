@@ -54,12 +54,23 @@ const char* mode_name(fay_capture::CaptureMode mode) {
     return "unknown";
 }
 
+const char* mode_token(fay_capture::CaptureMode mode) {
+    switch (mode) {
+        case fay_capture::CaptureMode::Preview: return "preview";
+        case fay_capture::CaptureMode::Raw: return "raw";
+        case fay_capture::CaptureMode::Ffv1: return "ffv1";
+        case fay_capture::CaptureMode::Mpp: return "mpp";
+    }
+    return "unknown";
+}
+
 void print_usage(const char* executable) {
     std::cout
         << "Usage: " << executable << " --config PATH [options]\n\n"
         << "Options:\n"
-        << "  --mode MODE               preview (default), raw, ffv1, or mpp\n"
-        << "  --output PATH             Recording root for raw/ffv1 (default: ./recordings)\n"
+        << "  --mode MODE               Initial mode: preview, raw, ffv1, or mpp\n"
+        << "  --record-mode MODE        Web start-recording mode (default: mpp)\n"
+        << "  --output PATH             Recording root for raw/ffv1/mpp (default: ./recordings)\n"
         << "  --duration SECONDS        Stop automatically; 0 means until SIGINT\n"
         << "  --frame-pool COUNT        Preallocated image slots (default: 12)\n"
         << "  --max-frame-mib MIB       Capacity of each slot (default: 8)\n"
@@ -73,7 +84,7 @@ void print_usage(const char* executable) {
         << "  --status-interval SEC     Console statistics interval (default: 1)\n"
         << "  --data-sync-interval SEC  fdatasync interval; 0 means shutdown only\n"
         << "  --min-free-gib GIB        Stop raw/ffv1 recording below this free space (default: 2)\n"
-        << "  --mpp-qp QP               MPP H.265 fixed QP 0-51 (default: 10)\n"
+        << "  --mpp-qp QP               MPP H.265 fixed QP 0-51 (default: 18)\n"
         << "  -h, --help                Show this help\n";
 }
 
@@ -95,6 +106,8 @@ CliOptions parse_cli(int argc, char** argv) {
             options.capture.output_root = require_value();
         } else if (argument == "--mode") {
             options.capture.mode = parse_mode(require_value());
+        } else if (argument == "--record-mode") {
+            options.capture.recording_mode = parse_mode(require_value());
         } else if (argument == "--control-socket") {
             options.capture.control_socket = require_value();
         } else if (argument == "--duration") {
@@ -178,7 +191,8 @@ std::string control_status(const fay_capture::CaptureService& service) {
     return out.str();
 }
 
-std::string control_command(const std::string& request, fay_capture::CaptureService& service) {
+std::string control_command(const std::string& request, fay_capture::CaptureService& service,
+                            fay_capture::CaptureMode default_recording_mode) {
     std::istringstream input(request);
     std::string command;
     input >> command;
@@ -189,7 +203,7 @@ std::string control_command(const std::string& request, fay_capture::CaptureServ
         if (command == "start_recording") {
             std::string mode_name;
             input >> mode_name;
-            if (mode_name.empty()) mode_name = "mpp";
+            if (mode_name.empty()) mode_name = mode_token(default_recording_mode);
             std::string error;
             if (!service.start_recording(parse_mode(mode_name), error)) {
                 return "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}\n";
@@ -248,8 +262,8 @@ int main(int argc, char** argv) {
         std::uint64_t previous_imu = 0;
 
         while (!g_stop_requested.load(std::memory_order_relaxed) && service.healthy()) {
-            control.poll([&service](const std::string& request) {
-                return control_command(request, service);
+            control.poll([&service, &options](const std::string& request) {
+                return control_command(request, service, options.capture.recording_mode);
             });
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             const auto now = std::chrono::steady_clock::now();

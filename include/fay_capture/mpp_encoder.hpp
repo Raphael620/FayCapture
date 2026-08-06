@@ -20,7 +20,7 @@ struct MppEncoderOptions {
     double frame_rate = 25.0;
     std::size_t frame_slots = 16U;
     std::size_t max_frame_bytes = 0U;
-    std::uint32_t fixed_qp = 10U;
+    std::uint32_t fixed_qp = 18U;
 };
 
 struct MppEncoderStats {
@@ -30,8 +30,9 @@ struct MppEncoderStats {
     bool healthy = true;
 };
 
-// Bounded producer feeding Rockchip's GStreamer MPP H.265 encoder. Fixed QP 10 is
-// visually near-lossless, but unlike FFV1 it is not mathematically lossless.
+// Bounded producer feeding Rockchip's GStreamer MPP H.265 encoder. The default
+// fixed QP 18 is a quality/size compromise; unlike FFV1 it is not mathematically
+// lossless.
 class MppEncoder {
 public:
     explicit MppEncoder(MppEncoderOptions options);

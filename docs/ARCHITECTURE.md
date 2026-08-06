@@ -7,8 +7,8 @@ FayCapture 的首要目标是让传感器采集保持独立、可预测。相机
 
 ```text
 image callback ─► fixed frame pool ─► recorder thread ─┬─► raw / FFV1 / MPP writer
-                                                        ├─► preview shared memory ─► fay_preview ─► MJPEG
-                                                        │                         └─► Hand Tracker
+                                                        ├─► preview shared memory ─► fay_preview ─► rectified MJPEG
+                                                        │                         └─► Hand Tracker ─► rectification + RKNN + stereo 3D
 IMU callback   ─► fixed SPSC IMU ring ────────────────┴─► VIO shared-memory rings ─► Basalt
                                                                                      ▲
 fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ───────────────────┘
@@ -22,10 +22,10 @@ fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ─�
 | 进程 / 模块 | 职责 | 缓冲策略 | 不应做的事 |
 | --- | --- | --- | --- |
 | `fay_capture` | SDK 生命周期、采集、排序、记录、发布共享内存 | 固定图像池 + SPSC IMU 环 | SDK 回调中编码、I/O、网络、VIO |
-| `fay_preview` | JPEG、MJPEG HTTP、状态和轨迹页面 | latest-frame，仅保留最新图像 | 回压采集端或读取 VIO 输入环 |
+| `fay_preview` | SDK 标定矫正、JPEG、MJPEG HTTP、状态和轨迹页面 | latest-frame，仅保留最新图像 | 回压采集端或读取 VIO 输入环 |
 | `fay_algorithm_supervisor` | VIO/Hand 生命周期、重初始化、状态和异常退出码 | 不处理传感器数据 | 承担采集、图像算法或网页渲染 |
 | `fay_vio_*` | 读取时间同步的双目/IMU 并写轨迹 | 独立图像 / IMU 共享内存环 | 阻塞或控制采集端 |
-| `fay_hand_tracker` | latest-frame RKNN 双目手部检测与三角化 | 只读 Preview 共享内存 | 反压采集或与 VIO 交叉调度左右目 |
+| `fay_hand_tracker` | latest-frame 双目矫正、RKNN 手部检测、形状约束与三角化 | 只读 Preview 共享内存，复用预计算 remap map | 反压采集或与 VIO 交叉调度左右目 |
 | FFV1 子进程 | 无损压缩 | 独立预分配、有界队列 | 占用 SDK 回调或主记录队列 |
 
 ## 时间与同步
@@ -35,6 +35,11 @@ fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ─�
 - 适配器剔除非严格递增的 IMU 时间戳，避免负 `dt` 进入积分器。
 - 工厂标定包含相机/IMU 外参与时间偏移。不同算法的坐标原点可能不同，前端显示的距离是相对于该算法
   本次初始化原点的估计值。
+- Hand Tracker 和浏览器预览共享同一份 SDK 导出的 `fays_factory_calib_*.yaml`。检测在矫正像素坐标中
+  进行，三角化后用左目矫正旋转的转置变回 `camera0` 原始光学坐标；因此 Hand JSON 的
+  `coordinate_frame` 仍是 `camera0`，`image_space` 为 `stereo_rectified`。
+- 录制路径同时生成 `imu.csv` 和兼容用的 `imu.bin`。CSV 在 recorder 的批量写线程中生成，不在 SDK
+  回调中格式化；视频编码器仍是独立有界消费者。MPP 默认 H.265 QP 18，FFV1 仍可用于严格无损。
 
 ## 背压与故障处理
 

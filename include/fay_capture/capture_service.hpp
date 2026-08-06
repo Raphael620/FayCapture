@@ -12,6 +12,7 @@ namespace fay_capture {
 struct CaptureOptions {
     std::filesystem::path config_path;
     CaptureMode mode = CaptureMode::Preview;
+    CaptureMode recording_mode = CaptureMode::Mpp;
     std::filesystem::path output_root = "recordings";
     std::size_t frame_pool_slots = 12U;
     std::size_t max_frame_bytes = 8U * 1024U * 1024U;
@@ -25,7 +26,7 @@ struct CaptureOptions {
     std::uint32_t vio_imu_slots = 8192U;
     std::uint32_t vio_image_width = 640U;
     std::uint32_t vio_eye_height = 400U;
-    std::uint32_t mpp_fixed_qp = 10U;
+    std::uint32_t mpp_fixed_qp = 18U;
 };
 
 struct CaptureStatsSnapshot {

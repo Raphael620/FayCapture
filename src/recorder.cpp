@@ -232,12 +232,13 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
 
     imu_fd_ = ::open((session_directory_ / "imu.bin").c_str(),
                      O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    imu_csv_.open(session_directory_ / "imu.csv", std::ios::out | std::ios::trunc);
     if (mode == CaptureMode::Raw) {
         stereo_fd_ = ::open((session_directory_ / "stereo.bin").c_str(),
                             O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
     }
-    if ((mode == CaptureMode::Raw && stereo_fd_ < 0) || imu_fd_ < 0) {
-        error = "cannot open binary output files: " + std::string(std::strerror(errno));
+    if ((mode == CaptureMode::Raw && stereo_fd_ < 0) || imu_fd_ < 0 || !imu_csv_.is_open()) {
+        error = "cannot open recording output files: " + std::string(std::strerror(errno));
         return false;
     }
 
@@ -252,6 +253,11 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
     if (frames_csv_.is_open()) {
         frames_csv_ << "stream_sequence,sdk_sequence,sensor_timestamp_ns,host_monotonic_ns,"
                        "file_offset,width,height,channels,encoding,step,data_bytes\n";
+    }
+    imu_csv_ << "stream_sequence,sensor_timestamp_ns,host_monotonic_ns,gx,gy,gz,ax,ay,az\n";
+    if (!imu_csv_) {
+        error = "cannot write imu.csv header";
+        return false;
     }
     sync_csv_ << "stream_sequence,sdk_sequence,image_timestamp_ns,previous_image_timestamp_ns,"
                  "imu_first_sequence,imu_last_sequence,imu_count,nearest_imu_sequence,"
@@ -308,6 +314,9 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
 }
 
 void Recorder::close_outputs() {
+    if (imu_csv_.is_open()) {
+        imu_csv_.close();
+    }
     if (frames_csv_.is_open()) {
         frames_csv_.close();
     }
@@ -370,6 +379,8 @@ void Recorder::run() {
 bool Recorder::drain_imu() {
     std::lock_guard<std::mutex> lock(output_mutex_);
     std::array<ImuRecord, 512U> records{};
+    std::ostringstream csv_batch;
+    csv_batch << std::setprecision(17);
     std::size_t count = 0;
     bool popped = false;
     ImuSample sample;
@@ -394,6 +405,10 @@ bool Recorder::drain_imu() {
                 record.gyro[axis] = sample.gyro[axis];
                 record.acc[axis] = sample.acc[axis];
             }
+            csv_batch << sample.stream_sequence << ',' << sample.sensor_timestamp_ns << ','
+                      << sample.host_monotonic_ns << ',' << sample.gyro[0] << ','
+                      << sample.gyro[1] << ',' << sample.gyro[2] << ',' << sample.acc[0] << ','
+                      << sample.acc[1] << ',' << sample.acc[2] << '\n';
             imu_sync_points_.push_back(ImuSyncPoint{sample.stream_sequence,
                                                     sample.sensor_timestamp_ns});
         }
@@ -408,6 +423,11 @@ bool Recorder::drain_imu() {
     }
     if (!write_all(imu_fd_, records.data(), count * sizeof(ImuRecord))) {
         fail("write imu.bin failed");
+        return false;
+    }
+    imu_csv_ << csv_batch.str();
+    if (!imu_csv_) {
+        fail("write imu.csv failed");
         return false;
     }
     imu_written_.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
@@ -563,6 +583,9 @@ void Recorder::finalize_pending_sync() {
 }
 
 bool Recorder::sync_data_files() {
+    if (imu_csv_.is_open()) {
+        imu_csv_.flush();
+    }
     if (frames_csv_.is_open()) {
         frames_csv_.flush();
     }
@@ -571,7 +594,8 @@ bool Recorder::sync_data_files() {
     }
     const bool streams_ok = stereo_fd_ < 0 || ::fdatasync(stereo_fd_) == 0;
     const bool imu_ok = imu_fd_ < 0 || ::fdatasync(imu_fd_) == 0;
-    return streams_ok && imu_ok && (!frames_csv_.is_open() || static_cast<bool>(frames_csv_)) &&
+    return streams_ok && imu_ok && (!imu_csv_.is_open() || static_cast<bool>(imu_csv_)) &&
+           (!frames_csv_.is_open() || static_cast<bool>(frames_csv_)) &&
            (!sync_csv_.is_open() || static_cast<bool>(sync_csv_));
 }
 
@@ -591,6 +615,13 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         << "  \"state\": \"" << (final ? "complete" : "recording") << "\",\n"
         << "  \"sdk_version\": \"" << json_escape(sdk_version) << "\",\n"
         << "  \"capture_mode\": \"" << capture_mode_name(recording_mode_) << "\",\n"
+        << "  \"imu_csv_file\": \"imu.csv\",\n"
+        << "  \"imu_binary_file\": \"imu.bin\",\n"
+        << "  \"video_file\": \""
+        << (recording_mode_ == CaptureMode::Mpp ? "stereo_h265.mkv" :
+            recording_mode_ == CaptureMode::Ffv1 ? "stereo_ffv1.mkv" :
+            recording_mode_ == CaptureMode::Raw ? "stereo.bin" : "") << "\",\n"
+        << "  \"mpp_fixed_qp\": " << options_.mpp_fixed_qp << ",\n"
         << "  \"source_config\": \"" << json_escape(config_path.string()) << "\",\n"
         << "  \"images_received\": " << pipeline_stats.images_received << ",\n"
         << "  \"images_written\": " << recorder_stats.images_written << ",\n"

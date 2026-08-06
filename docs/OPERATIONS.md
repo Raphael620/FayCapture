@@ -14,7 +14,8 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
   --vio-shm /fay_capture_vio
 
 ./build/fay_preview --shm /fay_capture_preview --port 8001 \
-  --fps 10 --quality 80 --max-width 1600
+  --fps 10 --quality 80 --max-width 1600 \
+  --calib config/fays_factory_calib_3500000262160090.yaml
 ```
 
 预览接口：
@@ -26,6 +27,7 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
 | `/api/status` | 采集健康状态、录制状态和会话计数 |
 | `/api/imu` | 最新 IMU、姿态和速率 |
 | `/api/hands` | 最新 Hand Tracker JSON |
+| `/api/calibration` | 当前矫正预览使用的 SDK 双目/IMU 外参 |
 | `/api/spatial/status` | 空间计算总开关、代次和 VIO/Hand 子进程状态 |
 | `/events` | IMU 30 Hz、Hand 20 Hz、VIO 20 Hz 的持久 SSE 事件流 |
 | `/api/recording/start` / `/api/recording/stop` | 通过 POST 启停 MPP 录制 |
@@ -42,7 +44,7 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
 
 推荐使用统一启动脚本。它让采集、算法监管、Basalt、Hand Tracker 和预览保持独立进程，并固定已经
 实测的 CPU 亲和性。默认配置 `config/pipeline_rk3588.conf` 使用 `preview` 启动，不写盘；在网页按
-`Start recording` 后才启动 MPP 录制。
+`Start recording` 后才按 `RECORD_MODE` 启动录制，默认是 RK3588 MPP H.265。
 
 ```bash
 cd /home/pi/FayCapture
@@ -55,6 +57,8 @@ scripts/run_rk3588_pipeline.sh
 SPATIAL_ENABLED=1
 VIO_ENABLED=1
 HAND_ENABLED=1
+RECORD_MODE=mpp
+MPP_QP=18
 ```
 
 配置优先级为“命令行参数 > `FAY_*` 环境变量 > `config/pipeline_rk3588.conf` > 内置默认值”。例如：
@@ -69,6 +73,9 @@ scripts/run_rk3588_pipeline.sh --enable-spatial --enable-vio --disable-hand
 # 环境变量形式仍然支持
 FAY_ENABLE_SPATIAL=1 FAY_ENABLE_VIO=0 FAY_ENABLE_HAND=1 \
   scripts/run_rk3588_pipeline.sh
+
+# 例如改为严格无损 FFV1；命令行优先于配置文件
+scripts/run_rk3588_pipeline.sh --record-mode ffv1
 ```
 
 `SPATIAL_ENABLED` 是初始总开关；网页可在运行期改变它。`VIO_ENABLED` 和 `HAND_ENABLED` 是本次
@@ -77,14 +84,29 @@ FAY_ENABLE_SPATIAL=1 FAY_ENABLE_VIO=0 FAY_ENABLE_HAND=1 \
 新的 Basalt/RKNN 进程和初始化原点；`vio.csv` 使用 `# spatial-generation N` 标记每个 VIO 分段，
 历史数据不会因重新初始化而被覆盖。
 
-打开 `http://192.168.1.3:8001/` 后，`Start recording` / `Stop recording` 控制当前会话，
+打开 `http://192.168.1.3:8001/` 后，`Start recording` / `Stop recording` 控制当前会话；Start recording
+使用配置中的 `RECORD_MODE`，不会再把编码格式硬编码在网页中。
 `Stop capture` 关闭采集服务。对应的本机控制 socket 默认是
 `/tmp/fay_capture_control.sock`，命令为 `status`、`start_recording mpp`、`stop_recording`
 和 `shutdown`。算法监管 socket 是 `/tmp/fay_algorithm_control.sock`，命令为 `status`、`start`、
 `stop`、`restart` 和 `shutdown`。重启 `fay_preview` 不会停止采集、VIO 或 Hand Tracker。
 
-页面的双目 MJPEG 是质量 80、宽度上限 1600 的监控预览；录制文件由独立 MPP H.265 编码器产生，
-两者参数和数据路径互不相同。
+页面的双目 MJPEG 是质量 80、宽度上限 1600 的监控预览；当前页面显示的是由 SDK 工厂鱼眼标定
+生成的双目矫正图像，原始采集和录制数据仍保持 SDK 原始图像。Hand Tracker 也使用同一套矫正映射，
+三维输出旋回左目原始光学坐标系，因此可以和 VIO/相机外参对齐。`/api/calibration` 会返回 Spatial
+View 使用的真实左右目和 IMU 位置关系。
+
+### 录制编码选择
+
+| 模式 | 文件 | 特性 |
+| --- | --- | --- |
+| `mpp` | `stereo_h265.mkv` | RK3588 硬件 H.265，默认 QP 18，质量/体积平衡，推荐日常采集 |
+| `ffv1` | `stereo_ffv1.mkv` | FFV1 数学无损，CPU/空间开销显著更大，用于基准和归档 |
+| `raw` | `stereo.bin` | 原始拼接图像，体积最大，适合逐字节复现 |
+
+MPP 的 QP 越低质量越高、文件越大；`QP 18` 不是数学无损，但通常比 QP 10 明显节省空间，仍保留
+较高视觉质量。可通过配置 `MPP_QP`、环境变量 `FAY_MPP_QP` 或启动参数 `--mpp-qp` 调整。视频模式
+可通过 `RECORD_MODE`、`FAY_RECORD_MODE` 或 `--record-mode` 配置。网页启动录制默认采用该值。
 
 网页实时遥测使用一条持久 SSE 连接，而不是让 IMU 等待 VIO 或为每次刷新新建 HTTP 连接。服务端
 分别以约 30/20/20 Hz 发布 IMU/Hand/VIO 最新状态，浏览器通过 `requestAnimationFrame` 绘图；
@@ -140,7 +162,8 @@ MPP 编码依赖板端 GStreamer `mpph265enc` 插件。视频编码在线程/子
 | `stereo.bin` | 是 | 否 | 每帧含 `ImageRecordHeader` 的原始拼接双目图像 |
 | `stereo_ffv1.mkv` | 否 | 是 | 无损灰度双目拼接视频 |
 | `stereo_h265.mkv` | 否 | 是 | RK3588 MPP H.265 近无损彩色双目拼接视频 |
-| `imu.bin` | 是 | 是 | 固定长度 `ImuRecord` 序列 |
+| `imu.csv` | 是 | 是 | 用户可直接读取的 IMU CSV，列为序号、SDK 纳秒时间戳、主机单调时间戳、三轴陀螺仪和三轴加速度 |
+| `imu.bin` | 是 | 是 | 固定长度 `ImuRecord` 序列，保留用于高性能/兼容旧解析器 |
 | `frames.csv` / `video_frames.csv` | 是 | 是 | 帧时间戳、图像属性和索引 |
 | `sync.csv` | 是 | 是 | 每帧对应的 IMU 序号区间 |
 

@@ -52,7 +52,8 @@ CONFIG="${FAY_CONFIG:-$ROOT_DIR/config/fays_vikit_rk3588.yaml}"
 OUTPUT_ROOT="${FAY_OUTPUT_ROOT:-$(config_value OUTPUT_ROOT /home/pi/captures)}"
 MODE="${FAY_MODE:-$(config_value MODE preview)}"
 DURATION="${FAY_DURATION:-0}"
-MPP_QP="${FAY_MPP_QP:-10}"
+MPP_QP="${FAY_MPP_QP:-$(config_value MPP_QP 18)}"
+RECORD_MODE="${FAY_RECORD_MODE:-$(config_value RECORD_MODE mpp)}"
 
 # Validated on the NanoPi-M6: two big cores for capture/MPP, two big cores for
 # Basalt, and little cores for the NPU application's CPU-side preprocessing.
@@ -87,7 +88,9 @@ Usage: $0 [options]
   --vio BOOL              Allow Basalt VIO when spatial is enabled
   --hand BOOL             Allow RKNN Hand when spatial is enabled
   --preview BOOL          Enable the HTTP preview service
-  --mode MODE             preview, mpp, raw, or ffv1
+  --mode MODE             initial capture mode: preview, mpp, raw, or ffv1
+  --record-mode MODE      browser Start recording default (mpp, ffv1, or raw)
+  --duration SEC          stop automatically after SEC seconds (0 means until stopped)
   --output PATH           Recording root
   --enable-spatial / --disable-spatial
   --enable-vio / --disable-vio
@@ -103,6 +106,8 @@ while (( $# > 0 )); do
         --hand) HAND_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
         --preview) PREVIEW_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
         --mode) MODE="$2"; shift 2 ;;
+        --record-mode) RECORD_MODE="$2"; shift 2 ;;
+        --duration) DURATION="$2"; shift 2 ;;
         --output) OUTPUT_ROOT="$2"; shift 2 ;;
         --enable-spatial) SPATIAL_ENABLED=1; shift ;;
         --disable-spatial) SPATIAL_ENABLED=0; shift ;;
@@ -252,7 +257,8 @@ trap 'exit 143' TERM
 
 capture_args=(
     --config "$CONFIG" --mode "$MODE" --output "$OUTPUT_ROOT"
-    --mpp-qp "$MPP_QP" --preview-shm "$PREVIEW_SHM" --preview-fps "$PREVIEW_FPS"
+    --record-mode "$RECORD_MODE" --mpp-qp "$MPP_QP" \
+    --preview-shm "$PREVIEW_SHM" --preview-fps "$PREVIEW_FPS"
     --vio-shm "$VIO_SHM" --duration "$DURATION" --control-socket "$CONTROL_SOCKET"
 )
 taskset -c "$CAPTURE_CPUS" stdbuf -oL -eL "$ROOT_DIR/build/fay_capture" \
@@ -298,6 +304,7 @@ if [[ "$PREVIEW_ENABLED" == "1" ]]; then
         "$ROOT_DIR/build/fay_preview" --shm "$PREVIEW_SHM" --port "$PREVIEW_PORT" \
         --trajectory "$VIO_OUTPUT" --vio-status "$VIO_STATUS" --imu-shm "$VIO_SHM" \
         --hands "$HAND_OUTPUT" --hand-status "$HAND_STATUS" \
+        --calib "$HAND_CALIB" \
         --control-socket "$CONTROL_SOCKET" --algorithm-socket "$ALGORITHM_SOCKET" \
         >"$PREVIEW_LOG" 2>&1 &
     preview_pid=$!

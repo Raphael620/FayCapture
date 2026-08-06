@@ -39,7 +39,7 @@ struct RecorderOptions {
     std::uint32_t vio_imu_slots = 8192U;
     std::uint32_t vio_image_width = 640U;
     std::uint32_t vio_eye_height = 400U;
-    std::uint32_t mpp_fixed_qp = 10U;
+    std::uint32_t mpp_fixed_qp = 18U;
 };
 
 struct RecorderStatsSnapshot {
@@ -113,6 +113,7 @@ private:
 
     int stereo_fd_ = -1;
     int imu_fd_ = -1;
+    std::ofstream imu_csv_;
     std::ofstream frames_csv_;
     std::ofstream sync_csv_;
     std::uint64_t stereo_offset_ = 0;

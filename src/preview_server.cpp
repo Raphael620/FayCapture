@@ -33,6 +33,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "fay_capture/preview_shm.hpp"
+#include "fay_capture/stereo_rectifier.hpp"
 #include "fay_capture/vio_input_shm.hpp"
 
 namespace {
@@ -54,6 +55,7 @@ struct Options {
     std::string imu_shm_name = "/fay_capture_vio";
     std::filesystem::path hands_path;
     std::filesystem::path hand_status_path;
+    std::filesystem::path calibration_path;
     std::string control_socket = "/tmp/fay_capture_control.sock";
     std::string algorithm_control_socket = "/tmp/fay_algorithm_control.sock";
 };
@@ -67,6 +69,7 @@ struct CacheStatus {
     std::uint32_t height = 0;
     std::uint32_t channels = 0;
     double source_fps = 0.0;
+    bool rectified = false;
 };
 
 void usage(const char* executable) {
@@ -81,6 +84,7 @@ void usage(const char* executable) {
               << "  --imu-shm NAME   IMU shared memory (default: /fay_capture_vio)\n"
               << "  --hands P        Live Hand JSONL/status file (optional)\n"
               << "  --hand-status P  Hand status JSON (optional)\n"
+              << "  --calib P        Factory stereo calibration for rectified preview (optional)\n"
               << "  --control-socket P  Capture control socket (optional)\n"
               << "  --algorithm-socket P  VIO/Hand supervisor socket (optional)\n";
 }
@@ -115,6 +119,8 @@ Options parse_options(int argc, char** argv) {
             options.hands_path = next();
         } else if (argument == "--hand-status") {
             options.hand_status_path = next();
+        } else if (argument == "--calib") {
+            options.calibration_path = next();
         } else if (argument == "--control-socket") {
             options.control_socket = next();
         } else if (argument == "--algorithm-socket") {
@@ -135,8 +141,9 @@ Options parse_options(int argc, char** argv) {
 
 class JpegCache {
 public:
-    JpegCache(fay_capture::PreviewReader& reader, const Options& options)
-        : reader_(reader), options_(options) {}
+    JpegCache(fay_capture::PreviewReader& reader, const Options& options,
+              std::shared_ptr<fay_capture::StereoRectifier> rectifier)
+        : reader_(reader), options_(options), rectifier_(std::move(rectifier)) {}
 
     ~JpegCache() {
         stop();
@@ -171,7 +178,8 @@ public:
     [[nodiscard]] CacheStatus status() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return CacheStatus{!jpeg_.empty(), stream_sequence_, published_monotonic_ns_,
-                           sensor_timestamp_ns_, width_, height_, channels_, source_fps_};
+                           sensor_timestamp_ns_, width_, height_, channels_, source_fps_,
+                           rectified_};
     }
 
 private:
@@ -191,14 +199,47 @@ private:
                 const int eye_height = stacked.rows / 2;
                 cv::Mat top = stacked.rowRange(0, eye_height);
                 cv::Mat bottom = stacked.rowRange(eye_height, eye_height * 2);
+                const int target_eye_width =
+                    std::min(top.cols, std::max(1, options_.max_width / 2));
+                const double preview_scale = static_cast<double>(target_eye_width) /
+                                             static_cast<double>(top.cols);
+                const int target_eye_height = std::max(
+                    1, static_cast<int>(std::lround(top.rows * preview_scale)));
+                const cv::Size preview_size{target_eye_width, target_eye_height};
+                cv::Mat resized_top;
+                cv::Mat resized_bottom;
+                if (top.size() != preview_size) {
+                    cv::resize(top, resized_top, preview_size, 0.0, 0.0, cv::INTER_AREA);
+                    cv::resize(bottom, resized_bottom, preview_size, 0.0, 0.0,
+                               cv::INTER_AREA);
+                    top = resized_top;
+                    bottom = resized_bottom;
+                }
+                cv::Mat rectified_top;
+                cv::Mat rectified_bottom;
+                bool frame_rectified = false;
+                if (rectifier_ != nullptr) {
+                    std::string rectification_error;
+                    if (!rectifier_->ready() &&
+                        !rectifier_->prepare({top.cols, top.rows}, rectification_error)) {
+                        if (!rectification_failed_) {
+                            std::cerr << "Rectified preview disabled: " << rectification_error << '\n';
+                            rectification_failed_ = true;
+                        }
+                    } else if (rectifier_->rectify(top, bottom, rectified_top,
+                                                    rectified_bottom, rectification_error)) {
+                        frame_rectified = true;
+                    } else if (!rectification_failed_) {
+                        std::cerr << "Rectified preview disabled: " << rectification_error << '\n';
+                        rectification_failed_ = true;
+                    }
+                }
+                if (frame_rectified) {
+                    top = rectified_top;
+                    bottom = rectified_bottom;
+                }
                 cv::Mat side_by_side;
                 cv::hconcat(top, bottom, side_by_side);
-                if (side_by_side.cols > options_.max_width) {
-                    const double scale = static_cast<double>(options_.max_width) /
-                                         static_cast<double>(side_by_side.cols);
-                    cv::resize(side_by_side, side_by_side, cv::Size(), scale, scale,
-                               cv::INTER_AREA);
-                }
                 std::vector<std::uint8_t> encoded;
                 const std::vector<int> parameters{cv::IMWRITE_JPEG_QUALITY,
                                                   options_.jpeg_quality};
@@ -212,6 +253,7 @@ private:
                     width_ = frame.metadata.width;
                     height_ = frame.metadata.height;
                     channels_ = frame.metadata.channels;
+                    rectified_ = frame_rectified;
                     if (last_sensor_timestamp_ns_ != 0U &&
                         frame.metadata.stream_sequence > last_sequence &&
                         frame.metadata.sensor_timestamp_ns > last_sensor_timestamp_ns_) {
@@ -249,6 +291,9 @@ private:
     std::uint32_t height_ = 0;
     std::uint32_t channels_ = 0;
     double source_fps_ = 0.0;
+    bool rectified_ = false;
+    bool rectification_failed_ = false;
+    std::shared_ptr<fay_capture::StereoRectifier> rectifier_;
 };
 
 bool send_all(int socket_fd, const void* data, std::size_t bytes) {
@@ -484,8 +529,47 @@ std::string health_json(const CacheStatus& status, const ImuSnapshot& imu) {
          << ",\"source_height\":" << status.height
          << ",\"source_channels\":" << status.channels
          << ",\"source_fps\":" << status.source_fps
+         << ",\"image_space\":\"" << (status.rectified ? "stereo_rectified" : "source_fisheye") << '"'
          << ",\"imu_available\":" << (imu.available ? "true" : "false") << "}";
     return body.str();
+}
+
+std::string calibration_json(
+    const std::shared_ptr<fay_capture::StereoRectifier>& rectifier) {
+    if (rectifier == nullptr || !rectifier->loaded()) {
+        return "{\"available\":false}";
+    }
+    const auto& calibration = rectifier->calibration();
+    const cv::Vec3d right_origin = rectifier->right_origin_in_left();
+    const cv::Vec3d imu_origin = rectifier->imu_origin_in_left();
+    const cv::Matx33d right_axes = calibration.rotation_right_from_left.t();
+    const cv::Matx33d imu_axes = calibration.rotation_left_from_imu;
+    std::ostringstream out;
+    out << std::setprecision(10) << "{\"available\":true"
+        << ",\"ready\":" << (rectifier->ready() ? "true" : "false")
+        << ",\"image_space\":\"stereo_rectified\""
+        << ",\"calibration_width\":" << calibration.calibration_size.width
+        << ",\"calibration_height\":" << calibration.calibration_size.height
+        << ",\"right_origin_in_left\":[" << right_origin[0] << ','
+        << right_origin[1] << ',' << right_origin[2] << ']'
+        << ",\"imu_extrinsics_available\":"
+        << (calibration.has_imu_extrinsics ? "true" : "false")
+        << ",\"imu_origin_in_left\":[" << imu_origin[0] << ','
+        << imu_origin[1] << ',' << imu_origin[2] << ']'
+        << ",\"right_axes_in_left\":[";
+    for (int row = 0; row < 3; ++row) {
+        if (row != 0) out << ',';
+        out << '[' << right_axes(row, 0) << ',' << right_axes(row, 1) << ','
+            << right_axes(row, 2) << ']';
+    }
+    out << "],\"imu_axes_in_left\":[";
+    for (int row = 0; row < 3; ++row) {
+        if (row != 0) out << ',';
+        out << '[' << imu_axes(row, 0) << ',' << imu_axes(row, 1) << ','
+            << imu_axes(row, 2) << ']';
+    }
+    out << "]}";
+    return out.str();
 }
 
 bool parse_trajectory_row(const std::string& line, std::array<double, 4>& point) {
@@ -587,7 +671,9 @@ bool send_event(int socket_fd, const char* event, const std::string& payload) {
 }
 
 void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
-                  std::shared_ptr<ImuMonitor> imu_monitor, Options options,
+                  std::shared_ptr<ImuMonitor> imu_monitor,
+                  std::shared_ptr<fay_capture::StereoRectifier> rectifier,
+                  Options options,
                   std::atomic<int>& active_clients) {
     const auto close_client = [&] {
         (void)::close(socket_fd);
@@ -702,6 +788,11 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
         close_client();
         return;
     }
+    if (first_line.rfind("GET /api/calibration ", 0) == 0) {
+        send_json(socket_fd, calibration_json(rectifier));
+        close_client();
+        return;
+    }
     if (first_line.rfind("GET /api/hands ", 0) == 0) {
         const std::string payload = options.hand_status_path.empty()
             ? read_last_json_line(options.hands_path)
@@ -711,7 +802,7 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
         return;
     }
     if (first_line.rfind("POST /api/recording/start ", 0) == 0) {
-        send_json(socket_fd, control_request(options.control_socket, "start_recording mpp"));
+        send_json(socket_fd, control_request(options.control_socket, "start_recording"));
         close_client();
         return;
     }
@@ -794,12 +885,12 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
 <header class="topbar"><div class="brand"><div class="mark"></div><div><h1>FaySense VI Capture</h1><p>stereo inertial acquisition / live operations</p></div></div><div class="controls"><span id="captureChip" class="chip"><i></i>CAPTURE</span><span id="recordChip" class="chip"><i></i>STANDBY</span><button id="spatialBtn" class="btn spatial" disabled>Spatial pending</button><button id="recordBtn" class="btn record">Start recording</button><button id="captureBtn" class="btn stop">Stop capture</button></div></header>
 <section class="layout">
 <section class="panel stream-panel"><div class="panel-head"><h2>Stereo stream</h2><span id="streamState">Waiting for sensor</span></div><div class="frame-wrap"><div class="image-stage"><img id="stereoImage" src="/stream.mjpg" alt="Live stereo stream"><canvas id="handOverlay"></canvas></div></div><div class="meta"><div><b>Camera</b><strong>FS-VI80-S80C</strong></div><div><b>Per eye</b><strong id="cameraResolution">--</strong></div><div><b>Source rate</b><strong id="cameraFps">--</strong></div><div><b>Sensor timestamp</b><strong id="frameTimestamp">--</strong></div></div><div class="imu-dock"><section class="imu-panel"><div class="subhead"><h3>IMU telemetry</h3><span id="imuDisplayRate">30 Hz display</span></div><div class="telemetry"><div id="gyroBars"></div><div id="accelBars"></div></div></section><section class="imu-panel"><div class="subhead"><h3>IMU attitude</h3><span>complementary estimate</span></div><div class="orientation"><canvas id="attitudeCanvas" width="620" height="330"></canvas></div></section></div><div class="raw-status"><span>frame <strong id="footerFrame">--</strong> · IMU source <strong id="footerImuRate">--</strong> · Hand 3D <strong id="footerHand">--</strong></span><span id="footerState">control channel pending</span></div></section>
-<aside class="side"><section class="panel status-panel"><div class="panel-head"><h2>System status</h2><span id="statusText">Connecting</span></div><div class="metric-grid"><div class="metric"><label>Recorded frames</label><strong id="frames">--</strong><small id="frameDrops">drop --</small></div><div class="metric"><label>VIO latency</label><strong id="vioLatency">--</strong><small id="vioAverage">avg --</small></div><div class="metric"><label>Hand 3D</label><strong id="handCount">--</strong><small id="handPerf">waiting</small></div></div></section><section class="panel"><div class="panel-head"><h2>VIO position</h2><span>45° corner / metres</span></div><div class="vio-box"><canvas id="vioCanvas" width="760" height="320"></canvas><div class="vio-values"><span>X: <strong id="vioX">--</strong></span><span>Y: <strong id="vioY">--</strong></span><span>Z: <strong id="vioZ">--</strong></span></div></div></section><section class="panel spatial-panel"><div class="panel-head"><h2>Spatial view</h2><span id="sceneState">overhead worktable</span></div><div class="scene"><canvas id="sceneCanvas" width="760" height="470"></canvas><div class="legend"><span>Stereo frames</span><span class="imu">IMU frame</span><span class="left">Left hand</span><span class="right">Right hand</span></div><div class="scene-note">Operator-overhead view: camera rig behind the near table edge, looking into camera +Z.</div></div></section></aside>
+<aside class="side"><section class="panel status-panel"><div class="panel-head"><h2>System status</h2><span id="statusText">Connecting</span></div><div class="metric-grid"><div class="metric"><label>Recorded frames</label><strong id="frames">--</strong><small id="frameDrops">drop --</small></div><div class="metric"><label>VIO latency</label><strong id="vioLatency">--</strong><small id="vioAverage">avg --</small></div><div class="metric"><label>Hand 3D</label><strong id="handCount">--</strong><small id="handPerf">waiting</small></div></div></section><section class="panel"><div class="panel-head"><h2>VIO position</h2><span>45° corner / metres</span></div><div class="vio-box"><canvas id="vioCanvas" width="760" height="320"></canvas><div class="vio-values"><span>X: <strong id="vioX">--</strong></span><span>Y: <strong id="vioY">--</strong></span><span>Z: <strong id="vioZ">--</strong></span></div></div></section><section class="panel spatial-panel"><div class="panel-head"><h2>Spatial view</h2><span id="sceneState">overhead worktable</span></div><div class="scene"><canvas id="sceneCanvas" width="760" height="470"></canvas><div class="legend"><span>Stereo frames</span><span class="imu">IMU frame</span><span class="left">Left hand</span><span class="right">Right hand</span></div><div id="sceneNote" class="scene-note">SDK-calibrated sensor frames · rectified hand coordinates.</div></div></section></aside>
 </section>
 </main>
 <script>
 const $=id=>document.getElementById(id),fmt=(n,d=3)=>Number.isFinite(Number(n))?Number(n).toFixed(d):"--";
-const state={health:{},capture:{},spatial:{available:false,enabled:true,configured:true,healthy:false,generation:0,vio:{configured:true,running:false},hand:{configured:true,running:false}},imu:{gyro:[0,0,0],accel:[0,0,0],rpy:[0,0,0]},displayImu:{gyro:[0,0,0],accel:[0,0,0],rpy:[0,0,0]},hands:{hands:[],image_hands:{left:[],right:[]}},handHistory:[],displayFrameSequence:0,spatialHands:[],spatialHandFrame:0,traj:{points:[]},pose:{available:false},vio:{available:false}};
+const state={health:{},capture:{},calibration:{available:false,right_origin_in_left:[.080514,.000941,.000451],imu_origin_in_left:[-.0045,.014439,-.014182],right_axes_in_left:[[.999816,-.004502,-.018673],[.004493,.99999,-.000526],[.018675,.000442,.999826]],imu_axes_in_left:[[-.999778,.012239,-.017139],[-.013007,-.998881,.045468],[-.016563,.04568,.998819]]},spatial:{available:false,enabled:true,configured:true,healthy:false,generation:0,vio:{configured:true,running:false},hand:{configured:true,running:false}},imu:{gyro:[0,0,0],accel:[0,0,0],rpy:[0,0,0]},displayImu:{gyro:[0,0,0],accel:[0,0,0],rpy:[0,0,0]},hands:{hands:[],image_hands:{left:[],right:[]}},handHistory:[],displayFrameSequence:0,spatialHands:[],spatialHandFrame:0,traj:{points:[]},pose:{available:false},vio:{available:false}};
 const BONES=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]],HAND_COLORS=["#48c7d8","#ed6a69"];
 const handFilters=new Map(),TABLE_Y=.55,FRAME_AXES=["#ed6a69","#62d58b","#6ea8fe"];
 async function getJson(url,opts){const r=await fetch(url,Object.assign({cache:"no-store"},opts||{}));if(!r.ok)throw new Error(r.status);return await r.json()}
@@ -809,6 +900,7 @@ function vioActive(){const s=state.spatial||{},v=s.vio||{};return !!(s.available
 function handActive(){const s=state.spatial||{},h=s.hand||{};return !!(s.available&&s.enabled&&h.configured&&h.running)}
 function resetSpatialData(){state.hands={hands:[],image_hands:{left:[],right:[]}};state.handHistory=[];state.spatialHands=[];state.spatialHandFrame=0;state.traj={points:[]};state.pose={available:false};state.vio={available:false};handFilters.clear()}
 function applySpatial(spatial){const previous=state.spatial||{},available=!!(spatial&&spatial.available!==false&&spatial.ok!==false);state.spatial=available?spatial:{available:false,enabled:false,configured:false,healthy:false,generation:previous.generation||0,vio:{configured:false,running:false},hand:{configured:false,running:false}};const s=state.spatial,button=$("spatialBtn"),changed=Number(previous.generation||0)!==Number(s.generation||0)||!!previous.enabled!==!!s.enabled;button.disabled=!s.available||!s.configured;if(!s.available){button.textContent="Spatial unavailable";button.className="btn spatial"}else if(!s.configured){button.textContent="Spatial disabled in config";button.className="btn spatial"}else if(s.enabled&&s.healthy===false){button.textContent="Restart spatial";button.className="btn spatial degraded"}else if(s.enabled){button.textContent="Disable spatial";button.className="btn spatial active"}else{button.textContent="Enable spatial";button.className="btn spatial"}if(changed||!s.enabled)resetSpatialData();if(!vioActive()){setText("vioLatency",s.enabled&&s.vio&&s.vio.configured?"INIT":"OFF");setText("vioAverage",s.vio&&s.vio.configured?(s.enabled?"initializing":"spatial disabled"):"disabled in config");setText("vioX","--");setText("vioY","--");setText("vioZ","--")}if(!handActive()){setText("handCount",s.enabled&&s.hand&&s.hand.configured?"INIT":"OFF");setText("handPerf",s.hand&&s.hand.configured?(s.enabled?"initializing":"spatial disabled"):"disabled in config");setText("footerHand","--")}}
+function applyCalibration(calibration){if(!calibration||calibration.available===false)return;state.calibration=calibration;const o=calibration.imu_origin_in_left||[0,0,0];setText("sceneNote",`SDK extrinsics · IMU ${fmt(o[0]*1000,1)}, ${fmt(o[1]*1000,1)}, ${fmt(o[2]*1000,1)} mm from CAM L · rectified hand coordinates`)}
 function createBars(target,labels,unit){const controls=[];for(const name of labels){const row=document.createElement("div");row.className="axis";row.innerHTML="<code>"+name+"</code><div class=\"track\"><span class=\"fill\"></span></div><output>0.00 "+unit+"</output>";$(target).appendChild(row);controls.push({fill:row.querySelector(".fill"),output:row.querySelector("output"),unit})}return controls}
 const gyroUi=createBars("gyroBars",["GX","GY","GZ"],"rad/s"),accelUi=createBars("accelBars",["AX","AY","AZ"],"m/s²");
 function updateBars(controls,values,scale){controls.forEach((item,index)=>{const value=Number(values[index]||0),ratio=Math.min(1,Math.abs(value)/scale),left=value>=0?50:50-ratio*50;item.fill.className="fill "+(value<0?"neg":"");item.fill.style.left=left+"%";item.fill.style.width=(ratio*50)+"%";item.output.textContent=fmt(value,2)+" "+item.unit})}
@@ -818,7 +910,7 @@ function iso(point){const yaw=Math.PI/4,pitch=Math.PI/6,x=Math.cos(yaw)*point[0]
 function drawVio(){const c=$("vioCanvas"),g=c.getContext("2d"),w=c.width,h=c.height;g.fillStyle="#0d1216";g.fillRect(0,0,w,h);if(!vioActive()){const s=state.spatial||{},v=s.vio||{},message=!s.available?"Waiting for algorithm supervisor":!s.enabled?"Spatial computing disabled":!v.configured?"VIO disabled by configuration":"Initializing Basalt VIO";g.fillStyle="#84919b";g.font="13px system-ui";g.fillText(message,18,26);return}let points=(state.traj.points||[]).slice(-600);if(state.pose.available&&state.pose.point){const p=state.pose.point;if(!points.length||points[points.length-1].some((v,i)=>Math.abs(v-p[i])>1e-7))points.push(p)}if(!points.length){g.fillStyle="#84919b";g.font="13px system-ui";g.fillText("Waiting for Basalt pose",18,26);return}const projected=points.map(iso),originProjected=iso([0,0,0]),xs=projected.map(p=>p[0]).concat(originProjected[0]),ys=projected.map(p=>p[1]).concat(originProjected[1]),minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys),range=Math.max(maxX-minX,maxY-minY,.08)*1.35,cx=(minX+maxX)/2,cy=(minY+maxY)/2,P=q=>[w/2+(q[0]-cx)*w/range,h/2-(q[1]-cy)*h/range],origin=P(originProjected);const axisLength=range*.18,axes=[[[axisLength,0,0],"#48c7d8","X"],[[0,axisLength,0],"#62d58b","Y"],[[0,0,axisLength],"#ed6a69","Z"]];axes.forEach(([axis,color,label])=>{const q=P(iso(axis));g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.moveTo(...origin);g.lineTo(...q);g.stroke();g.fillStyle=color;g.font="10px ui-monospace";g.fillText(label,q[0]+4,q[1])});g.strokeStyle="#48c7d8";g.lineWidth=2.5;g.beginPath();projected.forEach((p,i)=>{const q=P(p);i?g.lineTo(...q):g.moveTo(...q)});g.stroke();g.fillStyle="#62d58b";g.beginPath();g.arc(...origin,5,0,Math.PI*2);g.fill();const end=P(projected[projected.length-1]);g.fillStyle="#ed6a69";g.beginPath();g.arc(...end,5,0,Math.PI*2);g.fill();const last=state.pose.available&&state.pose.point?state.pose.point:points[points.length-1];setText("vioX",fmt(last[0],4));setText("vioY",fmt(last[1],4));setText("vioZ",fmt(last[2],4))}
 function drawSkeleton(g,landmarks,color,project){g.strokeStyle=color;g.lineWidth=3;for(const [a,b] of BONES){if(!landmarks[a]||!landmarks[b])continue;const p=project(landmarks[a]),q=project(landmarks[b]);g.beginPath();g.moveTo(...p);g.lineTo(...q);g.stroke()}g.fillStyle=color;for(const point of landmarks){if(!point)continue;const p=project(point);g.beginPath();g.arc(...p,4,0,Math.PI*2);g.fill()}}
 function vsub(a,b){return a.map((v,i)=>v-b[i])}function vadd(a,b){return a.map((v,i)=>v+b[i])}function vscale(a,s){return a.map(v=>v*s)}function vdot(a,b){return a.reduce((s,v,i)=>s+v*b[i],0)}function vcross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}function vnorm(a){const n=Math.hypot(...a)||1;return a.map(v=>v/n)}
-const SCENE_EYE=[0,-1.7,-.48],SCENE_TARGET=[0,.5,.78],SCENE_FORWARD=vnorm(vsub(SCENE_TARGET,SCENE_EYE)),SCENE_RIGHT=vnorm(vcross(SCENE_FORWARD,[0,-1,0])),SCENE_UP=vcross(SCENE_RIGHT,SCENE_FORWARD);
+const SCENE_EYE=[0,-2.2,.02],SCENE_TARGET=[0,.5,.82],SCENE_FORWARD=vnorm(vsub(SCENE_TARGET,SCENE_EYE)),SCENE_RIGHT=vnorm(vcross(SCENE_FORWARD,[0,-1,0])),SCENE_UP=vcross(SCENE_RIGHT,SCENE_FORWARD);
 function sceneProject(point,w,h){const q=vsub(point,SCENE_EYE),depth=Math.max(.04,vdot(q,SCENE_FORWARD)),focal=Math.min(w,h)*1.02;return[w*.5+vdot(q,SCENE_RIGHT)*focal/depth,h*.54-vdot(q,SCENE_UP)*focal/depth]}
 function matColumn(matrix,index){return[matrix[0][index],matrix[1][index],matrix[2][index]]}
 function drawFrame(g,P,origin,matrix,label,offset){const physical=P(origin),o=[physical[0]+offset[0],physical[1]+offset[1]];g.save();g.setLineDash([3,3]);g.strokeStyle="rgba(184,198,206,.36)";g.lineWidth=1;g.beginPath();g.moveTo(...physical);g.lineTo(...o);g.stroke();g.restore();g.fillStyle="#dce6ec";g.beginPath();g.arc(...physical,2.8,0,Math.PI*2);g.fill();g.fillStyle="#10161b";g.strokeStyle="#73838d";g.lineWidth=1;g.beginPath();g.arc(...o,5,0,Math.PI*2);g.fill();g.stroke();for(let i=0;i<3;i++){const projected=P(vadd(origin,vscale(matColumn(matrix,i),.12))),direction=vnorm([projected[0]-physical[0],projected[1]-physical[1]]),q=[o[0]+direction[0]*24,o[1]+direction[1]*24];g.strokeStyle=FRAME_AXES[i];g.lineWidth=2.4;g.beginPath();g.moveTo(...o);g.lineTo(...q);g.stroke();g.fillStyle=FRAME_AXES[i];g.beginPath();g.arc(...q,2.8,0,Math.PI*2);g.fill()}g.fillStyle="#d8e2e8";g.font="10px ui-monospace";const tw=g.measureText(label).width;g.fillText(label,o[0]-tw*.5,o[1]-11)}
@@ -826,14 +918,15 @@ function oneEuro(key,value,time){let f=handFilters.get(key);if(!f||time-f.time>.
 function filterSpatialHands(hands,time){return hands.map((hand,hi)=>{const id=(hand.model_handedness||"hand")+":"+hi,landmarks=(hand.landmarks||[]).map((p,pi)=>p?p.map((v,axis)=>oneEuro(id+":"+pi+":"+axis,Number(v),time)):p);return Object.assign({},hand,{landmarks})})}
 function frameDelta(hand){const current=Number(state.displayFrameSequence||state.health.stream_sequence||0),processed=Number(hand&&hand.frame_sequence||0);return current&&processed?current-processed:0}
 function overlayHand(){if(!state.handHistory.length)return state.hands;const sequence=Number(state.displayFrameSequence||0);if(!sequence)return state.hands;return state.handHistory.reduce((best,item)=>Math.abs(Number(item.frame_sequence||0)-sequence)<Math.abs(Number(best.frame_sequence||0)-sequence)?item:best,state.handHistory[0])}
-function drawScene(){const c=$("sceneCanvas"),g=c.getContext("2d"),w=c.width,h=c.height,P=p=>sceneProject(p,w,h);g.fillStyle="#0d1216";g.fillRect(0,0,w,h);const corners=[[-.72,TABLE_Y,.12],[.72,TABLE_Y,.12],[.72,TABLE_Y,1.48],[-.72,TABLE_Y,1.48]].map(P);g.fillStyle="#111b22";g.beginPath();corners.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.closePath();g.fill();g.strokeStyle="#36505f";g.lineWidth=1.5;g.stroke();g.strokeStyle="#233943";g.lineWidth=1;for(let x=-.6;x<=.61;x+=.15){const a=P([x,TABLE_Y,.12]),b=P([x,TABLE_Y,1.48]);g.beginPath();g.moveTo(...a);g.lineTo(...b);g.stroke()}for(let z=.2;z<=1.41;z+=.15){const a=P([-.72,TABLE_Y,z]),b=P([.72,TABLE_Y,z]);g.beginPath();g.moveTo(...a);g.lineTo(...b);g.stroke()}const leftOrigin=[0,0,0],rightOrigin=[.080514,.000941,.000451],imuOrigin=[-.0045,.014439,-.014182],identity=[[1,0,0],[0,1,0],[0,0,1]],rightAxes=[[.999816,-.004502,-.018673],[.004493,.99999,-.000526],[.018675,.000442,.999826]],imuAxes=[[-.999778,.012239,-.017139],[-.013007,-.998881,.045468],[-.016563,.04568,.998819]];const l=P(leftOrigin),r=P(rightOrigin);g.strokeStyle="#9aaab4";g.lineWidth=5;g.beginPath();g.moveTo(...l);g.lineTo(...r);g.stroke();const tableNearLeft=P([-.5,TABLE_Y,.16]),tableNearRight=P([.5,TABLE_Y,.16]);g.strokeStyle="rgba(72,199,216,.18)";g.lineWidth=1;for(const origin of [leftOrigin,rightOrigin]){const o=P(origin);for(const q of [tableNearLeft,tableNearRight]){g.beginPath();g.moveTo(...o);g.lineTo(...q);g.stroke()}}drawFrame(g,P,leftOrigin,identity,"CAM L",[-78,-18]);drawFrame(g,P,rightOrigin,rightAxes,"CAM R",[78,-18]);drawFrame(g,P,imuOrigin,imuAxes,"IMU",[0,-64]);const gap=Number(state.displayFrameSequence||state.health.stream_sequence||0)-Number(state.spatialHandFrame||0),hands=handActive()&&Math.abs(gap)<=8?state.spatialHands:[];hands.forEach((hand,index)=>{const handedness=(hand.model_handedness||"").toLowerCase(),color=handedness==="left"?HAND_COLORS[0]:handedness==="right"?HAND_COLORS[1]:HAND_COLORS[index%2],landmarks=hand.landmarks||[];g.save();g.globalAlpha=.16;drawSkeleton(g,landmarks.map(p=>p?[p[0],TABLE_Y,p[2]]:p),color,P);g.restore();drawSkeleton(g,landmarks,color,P);if(landmarks[0]){const wrist=P(landmarks[0]);g.fillStyle=color;g.font="11px ui-monospace";g.fillText((handedness||"hand").toUpperCase(),wrist[0]+7,wrist[1]-8)}});const s=state.spatial||{},hand=s.hand||{},label=hands.length?hands.length+" stereo hand"+(hands.length>1?"s":"")+(gap?" · "+Math.abs(gap)+"f hold":""):!s.available?"algorithm supervisor unavailable":!s.enabled?"spatial computing disabled":!hand.configured?"hand tracker disabled in config":hand.running?"worktable / sensor frames":"hand tracker initializing";setText("sceneState",label)}
+function drawScene(){const c=$("sceneCanvas"),g=c.getContext("2d"),w=c.width,h=c.height,P=p=>sceneProject(p,w,h);g.fillStyle="#0d1216";g.fillRect(0,0,w,h);const corners=[[-.72,TABLE_Y,.12],[.72,TABLE_Y,.12],[.72,TABLE_Y,1.48],[-.72,TABLE_Y,1.48]].map(P);g.fillStyle="#111b22";g.beginPath();corners.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.closePath();g.fill();g.strokeStyle="#36505f";g.lineWidth=1.5;g.stroke();g.strokeStyle="#233943";g.lineWidth=1;for(let x=-.6;x<=.61;x+=.15){const a=P([x,TABLE_Y,.12]),b=P([x,TABLE_Y,1.48]);g.beginPath();g.moveTo(...a);g.lineTo(...b);g.stroke()}for(let z=.2;z<=1.41;z+=.15){const a=P([-.72,TABLE_Y,z]),b=P([.72,TABLE_Y,z]);g.beginPath();g.moveTo(...a);g.lineTo(...b);g.stroke()}const calibration=state.calibration||{},leftOrigin=[0,0,0],rightOrigin=calibration.right_origin_in_left||[.080514,.000941,.000451],imuOrigin=calibration.imu_origin_in_left||[-.0045,.014439,-.014182],identity=[[1,0,0],[0,1,0],[0,0,1]],rightAxes=calibration.right_axes_in_left||[[.999816,-.004502,-.018673],[.004493,.99999,-.000526],[.018675,.000442,.999826]],imuAxes=calibration.imu_axes_in_left||[[-.999778,.012239,-.017139],[-.013007,-.998881,.045468],[-.016563,.04568,.998819]];const l=P(leftOrigin),r=P(rightOrigin);g.strokeStyle="#9aaab4";g.lineWidth=5;g.beginPath();g.moveTo(...l);g.lineTo(...r);g.stroke();const tableNearLeft=P([-.5,TABLE_Y,.16]),tableNearRight=P([.5,TABLE_Y,.16]);g.strokeStyle="rgba(72,199,216,.18)";g.lineWidth=1;for(const origin of [leftOrigin,rightOrigin]){const o=P(origin);for(const q of [tableNearLeft,tableNearRight]){g.beginPath();g.moveTo(...o);g.lineTo(...q);g.stroke()}}drawFrame(g,P,leftOrigin,identity,"CAM L",[-78,-18]);drawFrame(g,P,rightOrigin,rightAxes,"CAM R",[78,-18]);drawFrame(g,P,imuOrigin,imuAxes,"IMU",[0,-64]);const gap=Number(state.displayFrameSequence||state.health.stream_sequence||0)-Number(state.spatialHandFrame||0),hands=handActive()&&Math.abs(gap)<=8?state.spatialHands:[];hands.forEach((hand,index)=>{const handedness=(hand.handedness||hand.model_handedness||"").toLowerCase(),color=handedness==="left"?HAND_COLORS[0]:handedness==="right"?HAND_COLORS[1]:HAND_COLORS[index%2],landmarks=hand.landmarks||[];g.save();g.globalAlpha=.16;drawSkeleton(g,landmarks.map(p=>p?[p[0],TABLE_Y,p[2]]:p),color,P);g.restore();drawSkeleton(g,landmarks,color,P);if(landmarks[0]){const wrist=P(landmarks[0]);g.fillStyle=color;g.font="11px ui-monospace";g.fillText((handedness||"hand").toUpperCase(),wrist[0]+7,wrist[1]-8)}});const s=state.spatial||{},hand=s.hand||{},label=hands.length?hands.length+" stereo hand"+(hands.length>1?"s":"")+(gap?" · "+Math.abs(gap)+"f hold":""):!s.available?"algorithm supervisor unavailable":!s.enabled?"spatial computing disabled":!hand.configured?"hand tracker disabled in config":hand.running?"worktable / sensor frames":"hand tracker initializing";setText("sceneState",label)}
 function overlayProject(point,eye,width,height,canvasWidth,canvasHeight){return[(Number(point[0])+eye*width)*canvasWidth/(2*width),Number(point[1])*canvasHeight/height]}
 function drawOverlay(){const image=$("stereoImage"),canvas=$("handOverlay"),rect=image.getBoundingClientRect();if(rect.width<2||rect.height<2)return;const dpr=Math.min(window.devicePixelRatio||1,2),pixelWidth=Math.round(rect.width*dpr),pixelHeight=Math.round(rect.height*dpr);if(canvas.width!==pixelWidth||canvas.height!==pixelHeight){canvas.width=pixelWidth;canvas.height=pixelHeight}const g=canvas.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,rect.width,rect.height);if(!handActive()){const s=state.spatial||{},h=s.hand||{},label=!s.available?"HAND CONTROL UNAVAILABLE":!s.enabled?"HAND OFF · SPATIAL DISABLED":!h.configured?"HAND OFF · CONFIG":"HAND INITIALIZING";g.font="11px ui-monospace";const tw=g.measureText(label).width;g.fillStyle="rgba(5,7,8,.72)";g.fillRect(7,7,tw+12,20);g.fillStyle="#84919b";g.fillText(label,13,21);return}const hand=overlayHand(),width=Number(hand.image_width||0),height=Number(hand.eye_height||0),gap=frameDelta(hand),stale=Math.abs(gap)>5;if(!width||!height)return;const imageHands=hand.image_hands||{left:[],right:[]},groups=[imageHands.left||[],imageHands.right||[]];groups.forEach((list,eye)=>list.forEach((item,index)=>{const color=item.handedness==="left"?HAND_COLORS[0]:HAND_COLORS[1],P=p=>overlayProject(p,eye,width,height,rect.width,rect.height),box=item.box||[];if(box.length===4){const a=P([box[0],box[1]]),b=P([box[0]+box[2],box[1]+box[3]]);g.strokeStyle=color;g.lineWidth=1.5;g.strokeRect(a[0],a[1],b[0]-a[0],b[1]-a[1])}drawSkeleton(g,item.landmarks||[],color,P);const first=(item.landmarks||[])[0];if(first){const p=P(first);g.fillStyle=color;g.font="10px ui-monospace";g.fillText((item.handedness||"hand").toUpperCase()+" "+fmt(item.confidence,2),p[0]+5,p[1]-5)}}));const label=stale?"HAND STALE · Δ "+(gap>=0?"+":"")+gap+"f":"HAND "+fmt(hand.rate_hz,1)+" Hz · "+fmt(hand.processing_ms,0)+" ms · Δ "+(gap>=0?"+":"")+gap+"f";g.font="11px ui-monospace";const tw=g.measureText(label).width;g.fillStyle="rgba(5,7,8,.72)";g.fillRect(7,7,tw+12,20);g.fillStyle=stale?"#f2b84b":"#b8f0ca";g.fillText(label,13,21)}
-async function fetchSystem(){try{const [health,capture,spatial]=await Promise.all([getJson("/health"),getJson("/api/status"),getJson("/api/spatial/status")]);state.health=health;state.capture=capture;applySpatial(spatial);setChip($("captureChip"),!!health.live,"CAPTURE "+(health.live?"LIVE":"STALE"));setChip($("recordChip"),!!capture.recording,capture.recording?"RECORDING":"STANDBY",true);$("recordBtn").className="btn record "+(capture.recording?"active":"");$("recordBtn").textContent=capture.recording?"Stop recording":"Start recording";setText("streamState",health.live?"LIVE / "+fmt(health.source_fps,1)+" Hz":"NO SENSOR");setText("statusText",capture.healthy===false?"FAULT":state.spatial.enabled&&state.spatial.healthy===false?"ALGORITHM FAULT":health.live?"Nominal":"Waiting");setText("cameraResolution",health.source_width?health.source_width+" x "+Math.round(health.source_height/2):"--");setText("cameraFps",health.source_fps?fmt(health.source_fps,1)+" Hz":"--");setText("frameTimestamp",health.sensor_timestamp_ns||"--");setText("frames",capture.images_written??"--");setText("frameDrops","drop "+(capture.image_drops??"--"));setText("footerFrame",health.stream_sequence||"--");setText("footerState",capture.session?"session "+capture.session:"preview only")}catch(e){setText("statusText","LINK ERROR");setText("footerState","preview service unavailable")}}
+async function fetchSystem(){try{const [health,capture,spatial]=await Promise.all([getJson("/health"),getJson("/api/status"),getJson("/api/spatial/status")]);state.health=health;state.capture=capture;applySpatial(spatial);setChip($("captureChip"),!!health.live,"CAPTURE "+(health.live?"LIVE":"STALE"));setChip($("recordChip"),!!capture.recording,capture.recording?"RECORDING":"STANDBY",true);$("recordBtn").className="btn record "+(capture.recording?"active":"");$("recordBtn").textContent=capture.recording?"Stop recording":"Start recording";setText("streamState",health.live?((health.image_space==="stereo_rectified"?"RECTIFIED · ":"")+"LIVE / "+fmt(health.source_fps,1)+" Hz"):"NO SENSOR");setText("statusText",capture.healthy===false?"FAULT":state.spatial.enabled&&state.spatial.healthy===false?"ALGORITHM FAULT":health.live?"Nominal":"Waiting");setText("cameraResolution",health.source_width?health.source_width+" x "+Math.round(health.source_height/2):"--");setText("cameraFps",health.source_fps?fmt(health.source_fps,1)+" Hz":"--");setText("frameTimestamp",health.sensor_timestamp_ns||"--");setText("frames",capture.images_written??"--");setText("frameDrops","drop "+(capture.image_drops??"--"));setText("footerFrame",health.stream_sequence||"--");setText("footerState",capture.session?"session "+capture.session:"preview only")}catch(e){setText("statusText","LINK ERROR");setText("footerState","preview service unavailable")}}
 async function systemLoop(){await fetchSystem();setTimeout(systemLoop,500)}
+async function calibrationLoop(){try{applyCalibration(await getJson("/api/calibration"))}catch(e){}setTimeout(calibrationLoop,30000)}
 function applyImu(imu){if(imu.available)state.imu=imu;setText("imuDisplayRate",imu.rate_hz?"30 Hz display / "+fmt(imu.rate_hz,0)+" Hz source":"30 Hz display");setText("footerImuRate",imu.rate_hz?fmt(imu.rate_hz,0)+" Hz":"--")}
 function applyFrame(frame){state.displayFrameSequence=Number(frame.stream_sequence||0)}
-function applyHand(hand){if(!handActive())return;if(hand.available===false){setText("handCount","INIT");setText("handPerf","initializing");return}state.hands=hand;state.handHistory.push(hand);if(state.handHistory.length>24)state.handHistory.shift();const hands=hand.hands||[];if(hands.length){state.spatialHands=filterSpatialHands(hands,Number(hand.image_timestamp_ns||0)/1e9);state.spatialHandFrame=Number(hand.frame_sequence||0)}const detector=hand.detector_ran===false?"track":"D "+fmt(hand.detector_ms,0)+" ms";setText("handCount",hands.length);setText("handPerf",fmt(hand.rate_hz,1)+" Hz · "+detector+" / L "+fmt(hand.landmark_ms,0)+" ms");setText("footerHand",hands.length)}
+function applyHand(hand){if(!handActive())return;if(hand.available===false){setText("handCount","INIT");setText("handPerf","initializing");return}state.hands=hand;state.handHistory.push(hand);if(state.handHistory.length>24)state.handHistory.shift();const hands=hand.hands||[];if(hands.length){state.spatialHands=filterSpatialHands(hands,Number(hand.image_timestamp_ns||0)/1e9);state.spatialHandFrame=Number(hand.frame_sequence||0)}const detector=hand.detector_ran===false?"track":"D "+fmt(hand.detector_ms,0)+" ms";setText("handCount",hands.length);setText("handPerf",fmt(hand.rate_hz,1)+" Hz · "+detector+" / R "+fmt(hand.rectification_ms,0)+" / L "+fmt(hand.landmark_ms,0)+" ms");setText("footerHand",hands.length)}
 function applyPose(data){if(!vioActive())return;state.pose=data.pose||{available:false};state.vio=data.vio||{available:false};setText("vioLatency",state.vio.available?fmt(state.vio.latest_ms,1)+" ms":"INIT");setText("vioAverage",state.vio.available?"avg "+fmt(state.vio.average_ms,1)+" ms":"initializing")}
 const events=new EventSource("/events");events.addEventListener("imu",event=>{try{applyImu(JSON.parse(event.data))}catch(e){}});events.addEventListener("frame",event=>{try{applyFrame(JSON.parse(event.data))}catch(e){}});events.addEventListener("hand",event=>{try{applyHand(JSON.parse(event.data))}catch(e){}});events.addEventListener("pose",event=>{try{applyPose(JSON.parse(event.data))}catch(e){}});
 async function trajectoryLoop(){if(vioActive()){try{state.traj=await getJson("/vio/trajectory")}catch(e){}}else state.traj={points:[]};setTimeout(trajectoryLoop,250)}
@@ -841,7 +934,7 @@ function animate(){for(const key of ["gyro","accel","rpy"]){const target=state.i
 $("recordBtn").onclick=async()=>{const route=state.capture.recording?"/api/recording/stop":"/api/recording/start";$("recordBtn").disabled=true;try{await getJson(route,{method:"POST"});await fetchSystem()}finally{$("recordBtn").disabled=false}};
 $("spatialBtn").onclick=async()=>{const s=state.spatial||{},route=s.enabled?(s.healthy===false?"/api/spatial/restart":"/api/spatial/stop"):"/api/spatial/start";$("spatialBtn").disabled=true;try{applySpatial(await getJson(route,{method:"POST"}));await fetchSystem()}finally{$("spatialBtn").disabled=false}};
 $("captureBtn").onclick=async()=>{if(confirm("Stop capture service?")){await getJson("/api/capture/stop",{method:"POST"});$("captureBtn").disabled=true}};
-systemLoop();trajectoryLoop();requestAnimationFrame(animate);
+calibrationLoop();systemLoop();trajectoryLoop();requestAnimationFrame(animate);
 </script>
 </body>
 </html>
@@ -890,7 +983,16 @@ int main(int argc, char** argv) {
                       << "\nStart fay_capture with --preview-shm " << options.shm_name << " first.\n";
             return EXIT_FAILURE;
         }
-        auto cache = std::make_shared<JpegCache>(reader, options);
+        std::shared_ptr<fay_capture::StereoRectifier> rectifier;
+        if (!options.calibration_path.empty()) {
+            rectifier = std::make_shared<fay_capture::StereoRectifier>();
+            if (!rectifier->load(options.calibration_path, error)) {
+                std::cerr << "Cannot load preview calibration: " << error
+                          << "; serving source fisheye frames.\n";
+                rectifier.reset();
+            }
+        }
+        auto cache = std::make_shared<JpegCache>(reader, options, rectifier);
         cache->start();
         auto imu_monitor = std::make_shared<ImuMonitor>(options.imu_shm_name);
         imu_monitor->start();
@@ -920,7 +1022,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             active_clients.fetch_add(1, std::memory_order_relaxed);
-            std::thread(serve_client, client, cache, imu_monitor, options,
+            std::thread(serve_client, client, cache, imu_monitor, rectifier, options,
                         std::ref(active_clients)).detach();
         }
         (void)::close(listener);

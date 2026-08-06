@@ -37,6 +37,7 @@ if(FAY_ENABLE_RKNN)
         src/hand_tracker.cpp
         src/rknn_model.cpp
         src/preview_shm.cpp
+        src/stereo_rectifier.cpp
     )
     target_include_directories(fay_hand_tracker PRIVATE
         include "${FAYS_SDK_ROOT}/include" "${RKNN_INCLUDE_DIR}")
@@ -119,6 +120,7 @@ add_executable(fay_preview
     src/preview_server.cpp
     src/preview_shm.cpp
     src/vio_input_shm.cpp
+    src/stereo_rectifier.cpp
 )
 
 add_executable(fay_algorithm_supervisor
