@@ -38,10 +38,17 @@ fay_capture::CaptureMode parse_mode(const std::string& value) {
     if (value == "ffv1") {
         return fay_capture::CaptureMode::Ffv1;
     }
-    if (value == "mpp") {
+    if (value == "h265" || value == "mpp") {
         return fay_capture::CaptureMode::Mpp;
     }
-    throw std::runtime_error("--mode must be preview, raw, ffv1, or mpp");
+    throw std::runtime_error("--mode must be preview, raw, ffv1, or h265");
+}
+
+fay_capture::H265Backend parse_h265_backend(const std::string& value) {
+    if (value == "auto") return fay_capture::H265Backend::Auto;
+    if (value == "mpp") return fay_capture::H265Backend::RockchipMpp;
+    if (value == "ffmpeg") return fay_capture::H265Backend::Ffmpeg;
+    throw std::runtime_error("--h265-backend must be auto, mpp, or ffmpeg");
 }
 
 const char* mode_name(fay_capture::CaptureMode mode) {
@@ -49,7 +56,7 @@ const char* mode_name(fay_capture::CaptureMode mode) {
         case fay_capture::CaptureMode::Preview: return "preview-only";
         case fay_capture::CaptureMode::Raw: return "raw recording";
         case fay_capture::CaptureMode::Ffv1: return "FFV1 recording";
-        case fay_capture::CaptureMode::Mpp: return "MPP H.265 recording";
+        case fay_capture::CaptureMode::Mpp: return "H.265 recording";
     }
     return "unknown";
 }
@@ -59,7 +66,7 @@ const char* mode_token(fay_capture::CaptureMode mode) {
         case fay_capture::CaptureMode::Preview: return "preview";
         case fay_capture::CaptureMode::Raw: return "raw";
         case fay_capture::CaptureMode::Ffv1: return "ffv1";
-        case fay_capture::CaptureMode::Mpp: return "mpp";
+        case fay_capture::CaptureMode::Mpp: return "h265";
     }
     return "unknown";
 }
@@ -68,9 +75,9 @@ void print_usage(const char* executable) {
     std::cout
         << "Usage: " << executable << " --config PATH [options]\n\n"
         << "Options:\n"
-        << "  --mode MODE               Initial mode: preview, raw, ffv1, or mpp\n"
-        << "  --record-mode MODE        Web start-recording mode (default: mpp)\n"
-        << "  --output PATH             Recording root for raw/ffv1/mpp (default: ./recordings)\n"
+        << "  --mode MODE               Initial mode: preview, raw, ffv1, or h265\n"
+        << "  --record-mode MODE        Web start-recording mode (default: h265)\n"
+        << "  --output PATH             Recording root (default: ./recordings)\n"
         << "  --duration SECONDS        Stop automatically; 0 means until SIGINT\n"
         << "  --frame-pool COUNT        Preallocated image slots (default: 12)\n"
         << "  --max-frame-mib MIB       Capacity of each slot (default: 8)\n"
@@ -84,7 +91,10 @@ void print_usage(const char* executable) {
         << "  --status-interval SEC     Console statistics interval (default: 1)\n"
         << "  --data-sync-interval SEC  fdatasync interval; 0 means shutdown only\n"
         << "  --min-free-gib GIB        Stop raw/ffv1 recording below this free space (default: 2)\n"
-        << "  --mpp-qp QP               MPP H.265 fixed QP 0-51 (default: 18)\n"
+        << "  --video-fps FPS           Container/encoder frame rate (default: 25)\n"
+        << "  --h265-backend NAME       auto, mpp, or ffmpeg (default: auto)\n"
+        << "  --h265-quality VALUE      MPP QP / libx265 CRF 0-51 (default: 18)\n"
+        << "  --mpp-qp VALUE            Deprecated alias for --h265-quality\n"
         << "  -h, --help                Show this help\n";
 }
 
@@ -135,7 +145,11 @@ CliOptions parse_cli(int argc, char** argv) {
             options.capture.data_sync_interval_seconds = std::stod(require_value());
         } else if (argument == "--min-free-gib") {
             options.minimum_free_gib = std::stod(require_value());
-        } else if (argument == "--mpp-qp") {
+        } else if (argument == "--video-fps") {
+            options.capture.video_frame_rate = std::stod(require_value());
+        } else if (argument == "--h265-backend") {
+            options.capture.h265_backend = parse_h265_backend(require_value());
+        } else if (argument == "--h265-quality" || argument == "--mpp-qp") {
             options.capture.mpp_fixed_qp = static_cast<std::uint32_t>(std::stoul(require_value()));
         } else if (argument == "-h" || argument == "--help") {
             print_usage(argv[0]);
@@ -149,7 +163,8 @@ CliOptions parse_cli(int argc, char** argv) {
     }
     if (options.duration_seconds < 0.0 || options.status_interval_seconds <= 0.0 ||
         options.capture.data_sync_interval_seconds < 0.0 || options.capture.preview_fps < 0.0 ||
-        options.minimum_free_gib < 0.0 || options.capture.vio_frame_slots < 2U ||
+        options.minimum_free_gib < 0.0 || options.capture.video_frame_rate <= 0.0 ||
+        options.capture.vio_frame_slots < 2U ||
         options.capture.vio_imu_slots < 2U || options.capture.mpp_fixed_qp > 51U) {
         throw std::runtime_error("time values must be non-negative (status interval > 0)");
     }

@@ -1,0 +1,2 @@
+3b2dff04c69c5720a00a855270ddc4b555ab4d98c5c53744f8fbc8d23c95899b  lib/libbasalt_internal.a
+5455afedc167f8001db8a2e44699601e49649d71b5e4d5f5a08c1ec289ddd161  lib/libbasalt.so

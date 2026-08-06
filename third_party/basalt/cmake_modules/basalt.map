@@ -1,0 +1,6 @@
+BASALT_6.0.0 {
+	global:
+		vit_*;
+	local:
+		*;
+};

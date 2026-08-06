@@ -8,7 +8,7 @@ mkdir -p "$RUNTIME_DIR"
 
 # The production launcher owns an advisory lock, so an accidental double-click
 # is harmless. Detach from the desktop shell and keep diagnostics in /tmp.
-nohup "$ROOT_DIR/scripts/run_rk3588_pipeline.sh" \
+nohup "$ROOT_DIR/scripts/run_pipeline.sh" \
     --pipeline-config "$PIPELINE_CONFIG" \
     >>"$RUNTIME_DIR/desktop-launch.log" 2>&1 </dev/null &
 

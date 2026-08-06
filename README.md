@@ -1,208 +1,293 @@
 # FayCapture
 
-面向 **FaysSense 双目鱼眼 + IMU** 模组的 C++17 无界面采集、记录与实时定位后端。项目以
-FaysSense VIKit SDK 3.9.0 为基础，运行目标为 RK3588（aarch64）。它将相机 SDK 回调、磁盘记录、
-浏览器预览和 VIO 明确隔离，使较慢的下游消费者不会拖慢传感器采集。
+FayCapture 是面向 FaySense FS-VI80-S80C 双目 IMU 相机的高性能采集与空间计算后端。
+它在同一条传感器时间线上记录双目视频、原始 IMU、Basalt VIO 和双手 21 点三维关键点，并用独立
+HTTP 进程提供工业化实时界面。当前生产目标是 RK3588/aarch64；同一工程也支持 Ubuntu x86_64。
 
-> 当前阶段已完成稳定采集、无损录像、独立 Web 预览和多条 VIO 实验链路；项目暂停在“可验证的
-> 采集与定位基线”状态。Basalt 是推荐的定位基线，其他 VIO 后端仅用于评估。
+## 主要能力
 
-## 特性
+- 双目 1280×800/目彩色采集，当前相机/固件稳定上限为 25 FPS；
+- IMU 原始采样、纳秒传感器时间戳和图像到 IMU 最近邻/区间同步索引；
+- RK3588 MPP H.265、x86_64 FFmpeg/libx265、FFV1 数学无损及原始流四种落盘方式；
+- Basalt 小场景 stereo-inertial VIO，使用半分辨率图像和完整传感器时间线；
+- RKNN NPU Hand 后端及 OpenCV DNN ONNX CPU 自动回退；
+- 左右目同帧独立检测/跟踪、KB4 鱼眼射线三角化、异常手型约束；
+- VIO/Hand 可在网页中整体启停，算法进程重启不会中断原始采集；
+- `imu.csv`、`vio.csv`、`hands.jsonl` 和 HumanEgo 文档序列转换；
+- 可配置存储目录、桌面一键启动、GPIO 状态/按钮扩展接口预留。
 
-- 25 FPS 双目 RGB 图像与约 1 kHz IMU 的硬件纳秒时间戳采集。
-- 回调热路径只做校验、复制和有界入队；无 UI、编码、网络或磁盘 I/O。
-- 三种互斥采集模式：无落盘预览、原始可复现记录、FFV1 无损压缩录像。
-- 独立 `fay_preview` 进程提供 MJPEG 和轻量轨迹页面，不影响采集回调。
-- 预览和 Hand Tracker 默认使用原始鱼眼图像；Hand 三角化仅在几何阶段用 SDK 鱼眼标定反投影射线。
-- Hand 推理优先使用 RKNN/NPU；没有 RKNN 构建或模型时自动回退到 OpenCV DNN ONNX CPU 后端。
-- VIO 输入以独立共享内存环发布完整图像/IMU 时间序列，而非使用 Web 的 latest-frame 预览流。
-- 支持 Basalt（推荐）、ORB-SLAM3 和轻量 LK-PnP 三条实验 VIO 链路。
-
-## 系统概览
+## 进程与数据边界
 
 ```text
-FaysSense SDK callbacks
+FaySense SDK callbacks
         │
-        ▼
-  fixed frame pool + bounded IMU ring
-        │
-        ▼
-       recorder thread ──────► raw / FFV1 session files
-        │
-        ├────────────────────► latest-frame shared memory ─► fay_preview ─► MJPEG / web
-        │
-        └────────────────────► VIO shared-memory rings ───► one VIO process ─► trajectory CSV
+        ├─ image ─► fixed frame pool ─► recorder ─► H.265 / FFV1 / RAW
+        │                         ├────► preview shared memory
+        │                         └────► half-resolution VIO shared memory
+        └─ IMU ───► lock-free queue ───► imu.csv/bin + VIO shared memory
+
+algorithm supervisor ─┬─ Basalt process ─► vio.csv
+                      └─ Hand process ───► hands.jsonl
+
+preview HTTP process ◄── latest image / IMU / VIO / Hand files and shared memory
 ```
 
-所有箭头都是有界、单向的。预览、录像编码或定位变慢时，只会影响对应消费者；不能反压 SDK。
-详细的线程、同步与内存边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+SDK callback 中只校验元数据并复制到预分配内存；编码、推理、VIO、HTTP/JPEG 都不在 callback 中
+执行。队列有界且各消费者互不反压，因此网页或算法变慢不会卡住相机线程。图像、IMU、VIO 和 Hand
+都保留设备传感器时间戳，空间结果可以回查到原始帧。
 
-## 快速开始（RK3588）
+## 平台差异
 
-### 1. 构建
-
-板端默认 SDK 路径为 `/home/pi/FaysSense_VI_Kit_Release-v3.9.0`。RK3588 内存有限，构建请使用
-单线程（最多两线程），不要使用 `-j$(nproc)`：
-
-```bash
-cd /home/pi/FayCapture
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0
-cmake --build build --parallel 1
-```
-
-### 2. 启动不落盘采集与网页预览
-
-终端一：
-
-```bash
-./build/fay_capture \
-  --config config/fays_vikit_rk3588.yaml \
-  --mode preview --duration 0 \
-  --preview-shm /fay_capture_preview --preview-fps 25 \
-  --vio-shm /fay_capture_vio
-```
-
-终端二：
-
-```bash
-./build/fay_preview \
-  --shm /fay_capture_preview --port 8001 \
-  --fps 10 --quality 80 --max-width 1600
-```
-
-在同一局域网中打开 `http://<RK3588-IP>:8001/`。页面显示 `Live` 表示最近 1.5 秒有新帧；
-`No current capture` 表示它展示的是最后一帧，而不是正在采集的画面。两个进程均可独立停止、重启。
-
-## 采集模式与存储
-
-`fay_capture` 默认使用 `preview`，**不会创建会话目录或写入图像、IMU 和索引文件**。
-RK3588 上推荐使用 `scripts/run_rk3588_pipeline.sh` 启动多进程采集；它会把 VIO 和 Hand
-结果复制到同一个会话目录，并应用已实测的 CPU 亲和性。
-
-| 模式 | 用途 | 输出 |
+| 项目 | RK3588 / aarch64 | Ubuntu x86_64 |
 | --- | --- | --- |
-| `preview` | 实时预览 / VIO | 不落盘 |
-| `raw` | 算法复现、离线调试 | 原始双目帧、IMU、时间索引 |
-| `ffv1` | 节省空间的无损记录 | FFV1 Matroska 视频、IMU、时间索引 |
-| `mpp` | RK3588 高性能近无损记录 | MPP H.265 Matroska 视频、IMU、时间索引 |
+| 相机/IMU | 最小 VIKit runtime | 最小 VIKit runtime |
+| 默认视频编码 | GStreamer `mpph265enc` | FFmpeg `libx265` |
+| Hand | RKNN 2.3.0 / NPU | ONNX / OpenCV DNN CPU |
+| VIO | 裁剪 Basalt，float-only | 同一 Basalt 源码，本机重新编译 |
+| 当前验证状态 | 已编译并在 NanoPi-M6 实机运行 | 构建/打包脚本已提供，需在目标 x64 Ubuntu 验证 |
 
-原始记录约为 48.8 MB/s（约 171 GiB/h），因此应优先选择 `preview`、`ffv1` 或 `mpp`。`raw`、
-`ffv1` 和 `mpp` 在剩余空间低于 2 GiB 时会正常停止；阈值可由 `--min-free-gib` 修改。
+`h265` 是统一的用户模式；历史参数 `mpp` 和 `--mpp-qp` 仍作为兼容别名保留。
 
-```bash
-# 录制 60 秒 RK3588 MPP H.265 近无损视频
-./build/fay_capture --config config/fays_vikit_rk3588.yaml \
-  --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
-```
+## 依赖选择
 
-推荐的联合启动方式：
+### 相机 SDK
 
-```bash
-# 默认读取 config/pipeline_rk3588.conf：preview + Web + VIO + Hand
-scripts/run_rk3588_pipeline.sh
-
-# 命令行优先，可单独关闭 VIO 或 Hand
-scripts/run_rk3588_pipeline.sh --disable-vio --enable-hand
-```
-
-联合脚本默认网页录制模式为 `mpp`、MPP H.265 固定 QP 18，这是质量与体积的平衡档。严格无损
-归档可用 `--record-mode ffv1`；需要最大压缩性能时可调节 `--mpp-qp`（QP 越低质量越高、文件越大）。
-每个录制会话都会直接生成用户可读的 `imu.csv`，同时保留固定长度 `imu.bin` 供高性能解析和旧工具兼容。
-浏览器停止录制时会立即把该时刻的 `vio.csv`、`hands.jsonl` 和算法状态快照写入当前 session。
-
-无需 pip 依赖即可转换成 HumanEgo 每帧文档序列：
-
-```bash
-python3 tools/convert_to_humanego.py /home/pi/captures/<session>
-# 不给 session 参数时，自动选择当前目录最新且文件齐全的会话
-```
-
-RK3588 桌面可双击 `FaySense Capture` 一键启动；安装或更新快捷方式使用
-`scripts/install_desktop_launcher.sh`。Web 页的 `Disable spatial` 会停止 Basalt 和 RKNN Hand，
-再次启用时二者重新初始化，但双目/IMU 采集和预览始终不中断。
-
-会话目录、二进制格式、完整性检查和导出工具见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
-
-## VIO
-
-VIO 是独立进程，采集程序启动时传入 `--vio-shm /fay_capture_vio` 即可发布输入。**任一时刻只运行
-一个 VIO 消费者**，以免不必要地竞争 CPU 和内存。VIO 的轨迹坐标单位均为米，但在完成已知距离测试前
-不应将其当作测量结果。
-
-| 后端 | 状态 | 适用性 | RK3588 实测摘要 |
-| --- | --- | --- | --- |
-| Basalt | 推荐基线 | 原生 KB4 鱼眼、双目 + IMU 滑窗 | 640×400/目；亲和性固定后 25 FPS 输入无跳帧，状态端到端等待约 65 ms |
-| ORB-SLAM3 | 实验性 | 有成熟地图/重定位能力，但当前任务不需要 | 高负载、内存约 600–950 MiB，初始化与跟踪不稳定 |
-| LK-PnP | 实验性对照 | 低资源双目惯导里程计 | 约 25 FPS、约 20–25 ms/帧；无 BA、闭环或重定位，存在漂移 |
-
-### Basalt（推荐）
-
-构建 Basalt 适配器需要板端已有 Basalt 源码，并将 `basalt-headers` 的 Sophus 依赖固定为
-Sophus 1.24.6、打开 `BASALT_BUILTIN_SOPHUS=ON`。本项目只构建 `basalt_internal` 和无 GUI
-共享库，不启用 Pangolin、回环或地图模块：
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0 \
-  -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/pi/basalt-rk
-cmake --build build --target fay_vio_basalt --parallel 1
-```
-
-工厂标定已导出为 `config/fays_basalt_calib.json`。若标定更新，重新生成：
-
-```bash
-python3 tools/export_basalt_calib.py calibration/stereo_calib.yaml config/fays_basalt_calib.json
-```
-
-运行时将轨迹和状态传给预览服务：
-
-```bash
-taskset -c 6,7 ./build/fay_vio_basalt --shm /fay_capture_vio \
-  --calib config/fays_basalt_calib.json --config config/basalt_realtime.json \
-  --trajectory /tmp/fay_basalt_trajectory.csv --status /tmp/fay_basalt_status.json
-
-./build/fay_preview --shm /fay_capture_preview --port 8001 \
-  --trajectory /tmp/fay_basalt_trajectory.csv --vio-status /tmp/fay_basalt_status.json
-```
-
-`fay_preview` 会显示 XYZ、45° corner 轨迹和处理时间。Basalt 的时间是“图像提交至异步
-状态输出”的端到端等待，不能与同步 LK-PnP 的单帧耗时直接比较。
-
-ORB-SLAM3、LK-PnP 的限制和运行方式见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。ORB-SLAM3 及其
-组合发布受 GPL-3.0-or-later 约束，发布前必须单独审查许可证兼容性。
-
-## 项目结构
+完整采集后端仍依赖 VIKit：它负责设备初始化、彩色双目拆分、IMU 物理量、统一传感器时间戳和工厂
+标定读取。工程没有携带完整 SDK，只保留以下运行必需项：
 
 ```text
-config/       目标板、Basalt、ORB-SLAM3 标定和运行配置
-docs/         架构、运行手册、按日期记录的开发日志
-include/      公共 C++ 头文件
-scripts/      非持久化的 RK3588 临时调优脚本
-src/          采集、记录、预览和 VIO 进程实现
-tools/        会话检查、数据导出、标定转换和上游补丁工具
+third_party/fayssdk/
+├── include/fays_atrak/
+├── lib/aarch64/{libfays_vikit.so,libft602.so}
+├── lib/x86_64/{libfays_vikit.so,libft602.so}
+└── udev/51-ftd3xx.rules
 ```
 
-## 已验证的目标板配置
+不包含深度库、示例、ROS、GUI 或 SDK 自带 OpenCV。`.so` 是动态依赖，不会被“硬编码进”可执行
+文件；安装后的二进制使用 `$ORIGIN/../lib/faycapture` 相对 RUNPATH，因此无需把库复制到 `/usr/lib`。
 
-- RK3588 / aarch64，FaysSense VIKit SDK 3.9.0；RKNN Runtime 2.3.0，RKNPU 驱动 0.9.8。
-- 双目单目分辨率 1280×800，25 FPS；VIO 输入为每目 640×400。
-- IMU 约 1000 Hz。图像和 IMU 采用 SDK 硬件纳秒时间戳；当前 S80C 工厂标定的 Basalt 相机时间偏移为
-  +1.003484 ms。运行联合算法时必须使用 `taskset` 或本目录启动脚本固定 CPU 亲和性；实测未固定时
-  会出现上游图像时间戳 120 ms 间隔，固定后 60 秒联合测试为 0 次。
+OpenCV 并未锁定 SDK 中某个固定版本。源码要求 OpenCV 4.x 的 core/imgproc/calib3d/features2d/
+video/imgcodecs/dnn 模块。二进制包仍受目标系统 OpenCV SONAME/ABI 约束；跨 Ubuntu 大版本时推荐在
+目标机重建，而不是复制任意系统上的最终可执行文件。
 
-真实硬件上仍偶发约 80 ms 的上游相机时间戳间隔；SDK 帧序号连续、采集管线未见丢弃。长时运行前应
-检查磁盘容量、温度、时间戳间隙与 `fay_capture` 的统计输出。
+仅需标准 V4L2 图像的用户可以完全绕过 VIKit，见
+[`docs/CAMERA_ONLY.md`](docs/CAMERA_ONLY.md)。V4L2 原始 IMU payload 不等价于 SDK 已解析的
+物理量和同步语义。
+
+### Basalt
+
+`third_party/basalt/` 是当前运行版本的完整源码快照，不是 submodule。它裁掉了 GUI、Pangolin、
+OpenGV、数据集工具和回环/建图路径，保留光流、IMU 预积分和滑窗 VIO；仅实例化 float，最终
+`fay_vio_basalt` 静态链接 `libbasalt_internal.a`。源码目录可单独复制和构建。
+
+仓库内 `third_party/basalt/artifacts/` 保存 RK3588 预编译头文件和库。该静态库仍依赖目标系统的
+OpenCV、oneTBB、fmt、Eigen/cereal 头文件 ABI；脚本会在 x64 或 ABI 不匹配时重新构建。Sophus
+源码已内置，避免依赖发行版是否提供 `libsophus-dev`。
+
+### Hand
+
+Hand 流程由 palm detector、ROI 跟踪和 21-landmark 模型组成。Detector 未命中时不会运行第二阶段；
+跟踪稳定时按 `detector_interval` 跳过 Detector。实时 UI 只显示 21 点和骨架，不显示 Detector 框。
+
+- RK3588：`third_party/rknn/` 提供 RKNN header/runtime，模型在 `models/rknn/`；
+- x86_64：`models/onnx/` 由 OpenCV DNN 在 CPU 推理，不需要 ONNX Runtime；
+- 构建时关闭 RKNN 或运行时没有可用 RKNN 模型时，启动器自动选择 ONNX。
+
+Rockchip NPU 环境参考 [FriendlyElec NPU 文档](https://wiki.friendlyelec.com/wiki/index.php/NPU/zh)。
+
+## 仓库结构
+
+```text
+FayCapture/
+├── src/ include/              C++17 后端、算法适配器和 HTTP UI
+├── config/                    相机、标定、Basalt 和启动配置
+├── models/{rknn,onnx}/        双 Hand 后端模型
+├── third_party/
+│   ├── fayssdk/               最小双架构相机 runtime
+│   ├── rknn/                  aarch64 RKNN runtime/header
+│   └── basalt/                可独立构建的裁剪源码和 RK3588 artifacts
+├── scripts/                   构建、打包、部署和一键启动
+├── tools/                     检查、导出和 HumanEgo 转换
+├── packaging/                 Debian maintainer scripts
+├── desktop/                   桌面入口
+└── docs/                      架构、运维、开发记录和 camera-only 指南
+```
+
+## Ubuntu 构建
+
+安装依赖：
+
+```bash
+scripts/install_build_deps_ubuntu.sh
+```
+
+若网络访问 Ubuntu 官方源不稳定，可先将 apt 源切换到清华、USTC 或所在网络可达的国内镜像，再
+执行脚本。脚本不会自动改写用户的软件源。
+
+构建当前架构：
+
+```bash
+scripts/build_release.sh
+```
+
+RK3588 默认使用仓库内预编译 Basalt 和 RKNN；x64 会先调用：
+
+```bash
+scripts/build_basalt.sh
+```
+
+手工配置也可以：
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DFAY_ENABLE_BASALT=ON \
+  -DFAY_ENABLE_RKNN=ON \
+  -DFAY_USE_PREBUILT_BASALT=ON
+cmake --build build --parallel 4
+```
+
+x64 将后两个选项设为 `FAY_ENABLE_RKNN=OFF`、`FAY_USE_PREBUILT_BASALT=OFF`。
+
+## 打包与安装
+
+当前机器同时生成 tar.gz 和 deb：
+
+```bash
+scripts/package_release.sh
+```
+
+产物写入 `release/`：
+
+```text
+faycapture-0.2.0-rk3588-aarch64.tar.gz   # 在 RK3588 构建
+faycapture_0.2.0_arm64.deb
+faycapture-0.2.0-x86_64.tar.gz           # 在 x64 Ubuntu 构建
+faycapture_0.2.0_amd64.deb
+SHA256SUMS.txt
+```
+
+Debian 包：
+
+```bash
+sudo apt install ./faycapture_0.2.0_arm64.deb
+faycapture
+```
+
+tar.gz 使用系统布局，解压后执行安装助手：
+
+```bash
+sudo tar -xzf faycapture-0.2.0-rk3588-aarch64.tar.gz -C /
+/opt/faycapture/scripts/install_tarball.sh
+```
+
+包内包括最终可执行文件、相机 runtime、两套标定、默认启动配置、对应 Hand 模型、网页、桌面入口和
+`convert_to_humanego.py`。Deb 安装会注册 udev 规则和 `/usr/local/bin/faycapture`。
+
+> FaysSense、FTDI 和 RKNN 文件保留其厂商许可。公开分发 Deb/tar 前应确认相应再分发权；这不影响
+> 在已授权设备内部部署。
+
+## 启动与使用
+
+源码工作树：
+
+```bash
+scripts/run_pipeline.sh
+```
+
+安装包：
+
+```bash
+faycapture
+```
+
+浏览器打开 `http://<设备IP>:8001`。默认只预览；点击 `Start recording` 后以 H.265 落盘，停止时
+同步快照 VIO/Hand 文件。UI 中关闭 Spatial 会停止 VIO 和 Hand 进程但不影响图像/IMU采集；重新
+开启时两者重新初始化。
+
+桌面快捷方式：
+
+```bash
+scripts/install_desktop_launcher.sh
+```
+
+RK3588 小屏 Chromium 触摸/手机式布局：
+
+```bash
+scripts/install_chrome_mobile_mode.sh
+```
+
+### 配置优先级
+
+命令行参数 > `FAY_*` 环境变量 > `config/pipeline_*.conf` > 内置默认值。
+
+常用项：
+
+```ini
+OUTPUT_ROOT=/media/pi/SDCARD/captures
+RECORD_MODE=h265
+VIDEO_FPS=25
+H265_BACKEND=mpp
+H265_QUALITY=18
+SPATIAL_ENABLED=1
+VIO_ENABLED=1
+HAND_ENABLED=1
+```
+
+示例：
+
+```bash
+scripts/run_pipeline.sh --output /media/pi/SDCARD/captures --record-mode h265
+FAY_ENABLE_HAND=0 scripts/run_pipeline.sh
+FAY_H265_QUALITY=14 scripts/run_pipeline.sh
+```
+
+`H265_QUALITY` 在 MPP 下是固定 QP，在 libx265 下是 CRF；数值越低质量越高、文件越大。默认 18 是
+高质量与体积/性能的折中，并非数学无损。严格无损选择 `ffv1`，完全未编码选择 `raw`。
+
+编码帧率可由 `VIDEO_FPS`/`--video-fps` 配置，但必须等于相机真实输出帧率。当前设备虽在
+`VIDIOC_ENUM_FMT` 中声明 50 FPS，实测满分辨率请求返回 0-byte error buffer，半分辨率请求仍以
+25 FPS 输出；VIKit 满分辨率 50 配置会 `Stereo timeout`。因此正式配置保持 25 FPS。更换硬件/固件
+后，应先用 V4L2 buffer 时间戳验证真实帧率，再提高该值。
+
+## 每次录制的数据
+
+```text
+SESSION/
+├── stereo_h265.mkv | stereo_ffv1.mkv | stereo.bin
+├── video_frames.csv | frames.csv       # 视频帧到传感器时间戳
+├── imu.csv                              # 六轴物理量，用户首选
+├── imu.bin                              # 内部二进制恢复/高吞吐副本
+├── sync.csv                             # 每帧对应 IMU 区间和最近样本
+├── vio.csv                              # 独立 VIO 轨迹
+├── hands.jsonl                          # 独立 2D/3D Hand 结果
+├── capture_config.yaml
+├── sensor_metadata.json                 # 本次 SDK 实读内外参与设备信息
+├── fays_vikit_calibration.yaml          # SDK 原始标定导出
+├── *_status.json / algorithm_runtime.json
+└── session.json                         # 模式、统计、丢帧和完成状态
+```
+
+`imu.csv` 字段为 `stream_sequence,sensor_timestamp_ns,host_monotonic_ns,gx,gy,gz,ax,ay,az`。
+`video_frames.csv` 与 `vio.csv`/`hands.jsonl` 都保留 sensor timestamp；不要用文件写入时间做对齐。
+
+## HumanEgo 转换
+
+转换器只依赖 Python 标准库以及系统 `ffmpeg/ffprobe`，无需 pip：
+
+```bash
+python3 tools/convert_to_humanego.py /path/to/SESSION \
+  --output /path/to/humanego
+```
+
+省略 SESSION 时，它会选择当前目录最新且文件完整的录制。输出包含逐帧 RGB、`aria_slam.json`、
+`aria_hands.json`、`training_data.json`、最近 IMU 样本和源 `imu.csv`；不会继续执行 HumanEgo 模型
+预处理。
 
 ## 文档
 
+- [Camera-only / V4L2 指南](docs/CAMERA_ONLY.md)
 - [架构与实时性边界](docs/ARCHITECTURE.md)
-- [运行、记录与 VIO 手册](docs/OPERATIONS.md)
-- [直接 V4L2 读取说明](docs/V4L2_DIRECT.md)
-- [开发日志与实机验证记录](docs/DEVELOPMENT_LOG.md)
-
-## 许可证与第三方组件
-
-本仓库当前未附项目级许可证文件，向外发布前应先明确许可条款。FaysSense SDK、Basalt、ORB-SLAM3、
-FFmpeg 等组件各自适用其上游许可证；特别是 ORB-SLAM3 为 GPL-3.0-or-later，不应默认与其余
-代码以任意方式组合分发。
+- [运行、数据格式与故障处理](docs/OPERATIONS.md)
+- [开发与实测记录](docs/DEVELOPMENT_LOG.md)
+- [FaySense 官方 Quick Start](https://fayssense-vi-kit-release.readthedocs.io/zh-cn/latest/html/quick_start.html)

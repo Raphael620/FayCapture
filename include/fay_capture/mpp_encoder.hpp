@@ -14,6 +14,12 @@
 
 namespace fay_capture {
 
+enum class H265Backend {
+    Auto,
+    RockchipMpp,
+    Ffmpeg,
+};
+
 struct MppEncoderOptions {
     std::filesystem::path output_path;
     std::filesystem::path index_path;
@@ -21,6 +27,7 @@ struct MppEncoderOptions {
     std::size_t frame_slots = 16U;
     std::size_t max_frame_bytes = 0U;
     std::uint32_t fixed_qp = 18U;
+    H265Backend backend = H265Backend::Auto;
 };
 
 struct MppEncoderStats {
@@ -30,9 +37,9 @@ struct MppEncoderStats {
     bool healthy = true;
 };
 
-// Bounded producer feeding Rockchip's GStreamer MPP H.265 encoder. The default
-// fixed QP 18 is a quality/size compromise; unlike FFV1 it is not mathematically
-// lossless.
+// Bounded H.265 producer. Auto selects Rockchip GStreamer MPP on aarch64 and
+// FFmpeg/libx265 elsewhere. QP/CRF 18 is the default quality/size compromise;
+// unlike FFV1, this format is not mathematically lossless.
 class MppEncoder {
 public:
     explicit MppEncoder(MppEncoderOptions options);

@@ -8,6 +8,7 @@ mkdir -p "$DESKTOP_DIR"
 
 destination="$DESKTOP_DIR/FayCapture.desktop"
 install -m 0755 "$ROOT_DIR/desktop/FayCapture.desktop" "$destination"
+sed -i "s|^Exec=.*$|Exec=$ROOT_DIR/scripts/start_faycapture_desktop.sh|" "$destination"
 if command -v gio >/dev/null 2>&1; then
     gio set "$destination" metadata::trusted true >/dev/null 2>&1 || true
 fi

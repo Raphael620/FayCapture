@@ -80,7 +80,16 @@ const char* capture_mode_name(CaptureMode mode) {
         case CaptureMode::Preview: return "preview";
         case CaptureMode::Raw: return "raw";
         case CaptureMode::Ffv1: return "ffv1";
-        case CaptureMode::Mpp: return "mpp_h265";
+        case CaptureMode::Mpp: return "h265";
+    }
+    return "unknown";
+}
+
+const char* h265_backend_name(H265Backend backend) {
+    switch (backend) {
+        case H265Backend::Auto: return "auto";
+        case H265Backend::RockchipMpp: return "mpp";
+        case H265Backend::Ffmpeg: return "ffmpeg";
     }
     return "unknown";
 }
@@ -148,7 +157,7 @@ bool Recorder::start_recording(const std::filesystem::path& config_path,
         return false;
     }
     if (mode == CaptureMode::Preview) {
-        error = "recording mode must be raw, ffv1, or mpp";
+        error = "recording mode must be raw, ffv1, or h265";
         return false;
     }
     config_path_ = config_path;
@@ -285,7 +294,7 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
     if (mode == CaptureMode::Ffv1) {
         ffv1_encoder_ = std::make_unique<Ffv1Encoder>(Ffv1EncoderOptions{
             session_directory_ / "stereo_ffv1.mkv", session_directory_ / "video_frames.csv",
-            25.0, 16U, options_.preview_max_frame_bytes});
+            options_.video_frame_rate, 16U, options_.preview_max_frame_bytes});
         if (!ffv1_encoder_->start(error)) {
             ffv1_encoder_.reset();
             return false;
@@ -294,7 +303,8 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
     if (mode == CaptureMode::Mpp) {
         mpp_encoder_ = std::make_unique<MppEncoder>(MppEncoderOptions{
             session_directory_ / "stereo_h265.mkv", session_directory_ / "video_frames.csv",
-            25.0, 16U, options_.preview_max_frame_bytes, options_.mpp_fixed_qp});
+            options_.video_frame_rate, 16U, options_.preview_max_frame_bytes,
+            options_.mpp_fixed_qp, options_.h265_backend});
         if (!mpp_encoder_->start(error)) {
             mpp_encoder_.reset();
             return false;
@@ -621,7 +631,9 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         << (recording_mode_ == CaptureMode::Mpp ? "stereo_h265.mkv" :
             recording_mode_ == CaptureMode::Ffv1 ? "stereo_ffv1.mkv" :
             recording_mode_ == CaptureMode::Raw ? "stereo.bin" : "") << "\",\n"
-        << "  \"mpp_fixed_qp\": " << options_.mpp_fixed_qp << ",\n"
+        << "  \"video_frame_rate\": " << options_.video_frame_rate << ",\n"
+        << "  \"h265_backend\": \"" << h265_backend_name(options_.h265_backend) << "\",\n"
+        << "  \"h265_quality\": " << options_.mpp_fixed_qp << ",\n"
         << "  \"source_config\": \"" << json_escape(config_path.string()) << "\",\n"
         << "  \"images_received\": " << pipeline_stats.images_received << ",\n"
         << "  \"images_written\": " << recorder_stats.images_written << ",\n"

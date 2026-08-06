@@ -1,5 +1,21 @@
 # 开发记录
 
+## 2026-08-06：正式工程化与双架构发布准备
+
+- UI 不再显示 Palm detector ROI 框，只保留 21 点、骨架、左右手和置信度。
+- 相机依赖裁成 `libfays_vikit.so`、`libft602.so`、公开头文件和 udev 规则；移除未使用的
+  stereo-depth 强制依赖，安装二进制改为 `$ORIGIN` 相对 RUNPATH。
+- 将裁剪 Basalt 源码和 RK3588 artifacts 直接纳入 `third_party/basalt`，补齐上游 Sophus
+  子模块，并提供独立单线程构建脚本。
+- 内置 RKNN 2.3.0 aarch64 runtime/header 与 RKNN 模型；x64 明确使用 OpenCV DNN ONNX。
+- H.265 统一为 `h265` 模式：aarch64 默认 GStreamer MPP，x64 默认 FFmpeg/libx265；编码帧率
+  改为配置值，不再在 Recorder 中硬编码 25 FPS。
+- 新增 CMake install、CPack TGZ/DEB、Deb postinst/prerm、双架构 build/package 脚本、动态
+  V4L2 节点配置、50 FPS 独立测试档和 Chromium 小屏模式安装器。
+- 重写 README，并新增 camera-only 指南，明确 V4L2 raw、SDK callback 和标定边界。
+- 50 FPS 对照测试：满分辨率 V4L2 返回 0-byte error buffer，半分辨率实际仍为 25 FPS，VIKit
+  满分辨率配置没有图像 callback 并报 `Stereo timeout`；因此正式配置继续使用 25 FPS。
+
 ## 2026-07-30：第一阶段盘点与采集核心
 
 环境与设备：

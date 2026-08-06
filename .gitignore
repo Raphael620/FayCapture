@@ -1,0 +1,7 @@
+/build/
+/build-*/
+/release/
+/*.tmp.tar.gz
+__pycache__/
+*.pyc
+*.log

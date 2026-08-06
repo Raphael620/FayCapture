@@ -1,0 +1,37 @@
+# CMake / Ninja generated files
+/build/
+/build-*/
+/cmake-build-*/
+**/CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+install_manifest.txt
+Testing/
+
+# Local install and package output
+/install/
+*.deb
+
+# Runtime output and local datasets
+/recordings/
+/results/
+*.bag
+*.rosbag
+*.log
+
+# IDE / OS files
+.vscode/
+.idea/
+*.user
+.DS_Store
+Thumbs.db
+
+# Keep the checked-in RK3588 build metadata despite the generic CMake rules.
+!artifacts/build-info/
+!artifacts/build-info/CMakeCache.txt
+!artifacts/build-info/compile_commands.json

@@ -26,7 +26,9 @@ struct CaptureOptions {
     std::uint32_t vio_imu_slots = 8192U;
     std::uint32_t vio_image_width = 640U;
     std::uint32_t vio_eye_height = 400U;
+    double video_frame_rate = 25.0;
     std::uint32_t mpp_fixed_qp = 18U;
+    H265Backend h265_backend = H265Backend::Auto;
 };
 
 struct CaptureStatsSnapshot {

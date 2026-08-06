@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -19,6 +20,22 @@ std::string shell_quote(const std::string& text) {
     }
     quoted += '\'';
     return quoted;
+}
+
+bool command_succeeds(const char* command) {
+    return std::system(command) == 0;
+}
+
+H265Backend resolve_backend(H265Backend requested) {
+    if (requested != H265Backend::Auto) return requested;
+#if defined(__aarch64__) || defined(__arm64__)
+    if (command_succeeds(
+            "command -v gst-launch-1.0 >/dev/null 2>&1 && "
+            "gst-inspect-1.0 mpph265enc >/dev/null 2>&1")) {
+        return H265Backend::RockchipMpp;
+    }
+#endif
+    return H265Backend::Ffmpeg;
 }
 
 }  // namespace
@@ -87,24 +104,38 @@ bool MppEncoder::open_output(const FrameMetadata& metadata, std::string& error) 
     if (metadata.width == 0U || metadata.height == 0U || metadata.channels != 3U ||
         metadata.step != metadata.width * 3U ||
         metadata.data_bytes != metadata.step * metadata.height) {
-        error = "MPP mode requires tightly packed BGR/RGB8 input";
+        error = "H.265 mode requires tightly packed BGR/RGB8 input";
         return false;
     }
-    const char* format = metadata.encoding == AIE_RGB8 ? "rgb" : "bgr";
+    const H265Backend backend = resolve_backend(options_.backend);
+    const char* gst_format = metadata.encoding == AIE_RGB8 ? "rgb" : "bgr";
+    const char* ffmpeg_format = metadata.encoding == AIE_RGB8 ? "rgb24" : "bgr24";
     const auto rounded_fps = static_cast<unsigned>(std::lround(options_.frame_rate));
     std::ostringstream command;
-    command << "gst-launch-1.0 -q fdsrc fd=0 blocksize=" << metadata.data_bytes
-            << " ! videoparse format=" << format << " width=" << metadata.width
-            << " height=" << metadata.height << " framerate=" << rounded_fps << "/1"
-            << " ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0"
-            << " ! mpph265enc rc-mode=fixqp qp-init=" << options_.fixed_qp
-            << " qp-min=" << options_.fixed_qp << " qp-max=" << options_.fixed_qp
-            << " gop=" << rounded_fps << " max-pending=4 header-mode=each-idr"
-            << " ! h265parse ! matroskamux ! filesink location="
-            << shell_quote(options_.output_path.string());
+    if (backend == H265Backend::RockchipMpp) {
+        command << "gst-launch-1.0 -q fdsrc fd=0 blocksize=" << metadata.data_bytes
+                << " ! videoparse format=" << gst_format << " width=" << metadata.width
+                << " height=" << metadata.height << " framerate=" << rounded_fps << "/1"
+                << " ! queue max-size-buffers=4 max-size-bytes=0 max-size-time=0"
+                << " ! mpph265enc rc-mode=fixqp qp-init=" << options_.fixed_qp
+                << " qp-min=" << options_.fixed_qp << " qp-max=" << options_.fixed_qp
+                << " gop=" << rounded_fps << " max-pending=4 header-mode=each-idr"
+                << " ! h265parse ! matroskamux ! filesink location="
+                << shell_quote(options_.output_path.string());
+    } else {
+        command << "ffmpeg -hide_banner -loglevel error -y -f rawvideo -pixel_format "
+                << ffmpeg_format << " -video_size " << metadata.width << 'x' << metadata.height
+                << " -framerate " << options_.frame_rate
+                << " -i pipe:0 -an -c:v libx265 -preset ultrafast -crf "
+                << options_.fixed_qp << " -g " << rounded_fps
+                << " -pix_fmt yuv420p -f matroska "
+                << shell_quote(options_.output_path.string());
+    }
     FILE* output = ::popen(command.str().c_str(), "w");
     if (output == nullptr) {
-        error = "cannot start GStreamer MPP encoder";
+        error = backend == H265Backend::RockchipMpp
+                    ? "cannot start GStreamer MPP H.265 encoder"
+                    : "cannot start FFmpeg/libx265 encoder";
         return false;
     }
     auto index = std::make_unique<std::ofstream>(options_.index_path,
@@ -158,7 +189,7 @@ void MppEncoder::run() {
         (void)free_slots_.push(slot_index);
     }
     if (pipe_ != nullptr) {
-        if (::pclose(static_cast<FILE*>(pipe_)) != 0) fail("GStreamer MPP encoder exited with error");
+        if (::pclose(static_cast<FILE*>(pipe_)) != 0) fail("H.265 encoder exited with error");
         pipe_ = nullptr;
     }
     if (index_ != nullptr) {
@@ -169,7 +200,7 @@ void MppEncoder::run() {
 
 void MppEncoder::fail(const std::string& message) noexcept {
     healthy_.store(false, std::memory_order_release);
-    std::fprintf(stderr, "MPP encoder error: %s\n", message.c_str());
+    std::fprintf(stderr, "H.265 encoder error: %s\n", message.c_str());
 }
 
 MppEncoderStats MppEncoder::stats() const noexcept {

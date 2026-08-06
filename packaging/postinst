@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+ln -sfn /opt/faycapture/scripts/run_pipeline.sh /usr/local/bin/faycapture
+ln -sfn /opt/faycapture/desktop/FayCapture.desktop \
+    /usr/share/applications/faycapture.desktop
+install -m 0644 /opt/faycapture/share/faycapture/udev/51-ftd3xx.rules \
+    /etc/udev/rules.d/51-faycapture-ftd3xx.rules
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger >/dev/null 2>&1 || true
+
+exit 0

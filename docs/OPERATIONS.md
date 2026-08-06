@@ -48,7 +48,7 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
 
 ```bash
 cd /home/pi/FayCapture
-scripts/run_rk3588_pipeline.sh
+scripts/run_pipeline.sh
 ```
 
 空间计算启动配置如下，全部默认启用：
@@ -57,25 +57,26 @@ scripts/run_rk3588_pipeline.sh
 SPATIAL_ENABLED=1
 VIO_ENABLED=1
 HAND_ENABLED=1
-RECORD_MODE=mpp
-MPP_QP=18
+RECORD_MODE=h265
+H265_BACKEND=mpp
+H265_QUALITY=18
 ```
 
 配置优先级为“命令行参数 > `FAY_*` 环境变量 > `config/pipeline_rk3588.conf` > 内置默认值”。例如：
 
 ```bash
 # 启动采集和网页，但等待用户在网页开启全部空间计算
-scripts/run_rk3588_pipeline.sh --disable-spatial
+scripts/run_pipeline.sh --disable-spatial
 
 # 只允许 Basalt；网页总开关不会启动 Hand Tracker
-scripts/run_rk3588_pipeline.sh --enable-spatial --enable-vio --disable-hand
+scripts/run_pipeline.sh --enable-spatial --enable-vio --disable-hand
 
 # 环境变量形式仍然支持
 FAY_ENABLE_SPATIAL=1 FAY_ENABLE_VIO=0 FAY_ENABLE_HAND=1 \
-  scripts/run_rk3588_pipeline.sh
+  scripts/run_pipeline.sh
 
 # 例如改为严格无损 FFV1；命令行优先于配置文件
-scripts/run_rk3588_pipeline.sh --record-mode ffv1
+scripts/run_pipeline.sh --record-mode ffv1
 ```
 
 `SPATIAL_ENABLED` 是初始总开关；网页可在运行期改变它。`VIO_ENABLED` 和 `HAND_ENABLED` 是本次
@@ -87,7 +88,7 @@ scripts/run_rk3588_pipeline.sh --record-mode ffv1
 打开 `http://192.168.1.3:8001/` 后，`Start recording` / `Stop recording` 控制当前会话；Start recording
 使用配置中的 `RECORD_MODE`，不会再把编码格式硬编码在网页中。
 `Stop capture` 关闭采集服务。对应的本机控制 socket 默认是
-`/tmp/fay_capture_control.sock`，命令为 `status`、`start_recording mpp`、`stop_recording`
+`/tmp/fay_capture_control.sock`，命令为 `status`、`start_recording h265`、`stop_recording`
 和 `shutdown`。算法监管 socket 是 `/tmp/fay_algorithm_control.sock`，命令为 `status`、`start`、
 `stop`、`restart`、`snapshot <session>` 和 `shutdown`。浏览器停止录制时 Preview 会调用 snapshot，
 把当时的 VIO、Hand 和状态文件独立复制到该会话。重启 `fay_preview` 不会停止采集、VIO 或 Hand Tracker。
@@ -102,12 +103,13 @@ scripts/run_rk3588_pipeline.sh --record-mode ffv1
 
 | 模式 | 文件 | 特性 |
 | --- | --- | --- |
-| `mpp` | `stereo_h265.mkv` | RK3588 硬件 H.265，默认 QP 18，质量/体积平衡，推荐日常采集 |
+| `h265` | `stereo_h265.mkv` | RK3588 MPP / x64 libx265，默认质量 18，推荐日常采集 |
 | `ffv1` | `stereo_ffv1.mkv` | FFV1 数学无损，CPU/空间开销显著更大，用于基准和归档 |
 | `raw` | `stereo.bin` | 原始拼接图像，体积最大，适合逐字节复现 |
 
 MPP 的 QP 越低质量越高、文件越大；`QP 18` 不是数学无损，但通常比 QP 10 明显节省空间，仍保留
-较高视觉质量。可通过配置 `MPP_QP`、环境变量 `FAY_MPP_QP` 或启动参数 `--mpp-qp` 调整。视频模式
+较高视觉质量。可通过配置 `H265_QUALITY`、环境变量 `FAY_H265_QUALITY` 或启动参数
+`--h265-quality` 调整。视频模式
 可通过 `RECORD_MODE`、`FAY_RECORD_MODE` 或 `--record-mode` 配置。网页启动录制默认采用该值。
 
 网页实时遥测使用一条持久 SSE 连接，而不是让 IMU 等待 VIO 或为每次刷新新建 HTTP 连接。服务端
@@ -148,7 +150,7 @@ scripts/install_desktop_launcher.sh
 
 ```bash
 taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
-  --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
+  --mode h265 --output /home/pi/captures --duration 60 --min-free-gib 4 --h265-quality 10
 ```
 
 MPP 编码依赖板端 GStreamer `mpph265enc` 插件。视频编码在线程/子进程中执行；编码性能不足时
@@ -265,8 +267,8 @@ SAD 双目匹配和 PnP-RANSAC。它资源占用低，但没有滑窗 BA、闭�
 - 同一时刻仅启动一个 `fay_vio_*` 进程。停止算法用 `Ctrl+C` 或 `SIGTERM`，不需要停止采集和预览。
 - NanoPi-M6 联合运行时：采集/MPP 使用 CPU 4–5，Basalt 使用 6–7，Hand 的 CPU 侧使用 0–3；
   Preview 也固定在 0–3 并默认 `nice 10`，避免全幅 JPEG 编码抢占采集/VIO 大核。可直接使用
-  `scripts/run_rk3588_pipeline.sh`，或手工用 `taskset` 保持该分配。
-- `raw` / `ffv1` / `mpp` 消耗较快；开始长录制前先检查 `df -h` 和 `--min-free-gib`。
+  `scripts/run_pipeline.sh`，或手工用 `taskset` 保持该分配。
+- `raw` / `ffv1` / `h265` 消耗较快；开始长录制前先检查 `df -h` 和 `--min-free-gib`。
 - `scripts/tune_rk3588_runtime.sh` 仅用于临时 USB 缓冲 / DDR governor 调优，不写开机配置；应用前先了解
   当前系统策略。
 - 若出现 VIO 轨迹异常，先记录同一路径的 FFV1/RAW，并比对图像时间戳间隙、IMU 回退计数与已知距离。

@@ -1,0 +1,10 @@
+* text=auto
+
+*.sh text eol=lf
+packaging/postinst text eol=lf
+packaging/prerm text eol=lf
+*.py text eol=lf
+*.desktop text eol=lf
+
+# Preserve upstream/vendor formatting; whitespace checks apply to project code.
+third_party/** -whitespace

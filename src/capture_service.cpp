@@ -129,7 +129,9 @@ CaptureService::CaptureService(CaptureOptions options)
                                            options_.vio_imu_slots,
                                            options_.vio_image_width,
                                            options_.vio_eye_height,
-                                           options_.mpp_fixed_qp}) {}
+                                           options_.video_frame_rate,
+                                           options_.mpp_fixed_qp,
+                                           options_.h265_backend}) {}
 
 CaptureService::~CaptureService() {
     stop();
