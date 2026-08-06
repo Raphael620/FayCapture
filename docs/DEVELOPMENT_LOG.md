@@ -11,7 +11,7 @@
 - H.265 统一为 `h265` 模式：aarch64 默认 GStreamer MPP，x64 默认 FFmpeg/libx265；编码帧率
   改为配置值，不再在 Recorder 中硬编码 25 FPS。
 - 新增 CMake install、CPack TGZ/DEB、Deb postinst/prerm、双架构 build/package 脚本、动态
-  V4L2 节点配置、50 FPS 独立测试档和 Chromium 小屏模式安装器。
+  V4L2 节点配置、50 FPS 独立测试档和 Chromium 移动端 UA/小屏模式安装器。
 - 重写 README，并新增 camera-only 指南，明确 V4L2 raw、SDK callback 和标定边界。
 - 50 FPS 对照测试：满分辨率 V4L2 返回 0-byte error buffer，半分辨率实际仍为 25 FPS，VIKit
   满分辨率配置没有图像 callback 并报 `Stereo timeout`；因此正式配置继续使用 25 FPS。

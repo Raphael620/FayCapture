@@ -26,4 +26,4 @@ if (( installed == 0 )); then
     exit 1
 fi
 update-desktop-database "$LOCAL_APPS" >/dev/null 2>&1 || true
-echo "Chromium small-screen mode installed (scale=${FAY_CHROME_SCALE:-1.25})."
+echo "Chromium mobile-UA small-screen mode installed (scale=${FAY_CHROME_SCALE:-1.25})."

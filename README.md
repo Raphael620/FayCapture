@@ -4,6 +4,8 @@ FayCapture 是面向 FaySense FS-VI80-S80C 双目 IMU 相机的高性能采集�
 它在同一条传感器时间线上记录双目视频、原始 IMU、Basalt VIO 和双手 21 点三维关键点，并用独立
 HTTP 进程提供工业化实时界面。当前生产目标是 RK3588/aarch64；同一工程也支持 Ubuntu x86_64。
 
+![FayCapture 实时采集与空间计算界面](docs/assets/FayCaptureMain.png)
+
 ## 主要能力
 
 - 双目 1280×800/目彩色采集，当前相机/固件稳定上限为 25 FPS；
@@ -211,11 +213,14 @@ faycapture
 scripts/install_desktop_launcher.sh
 ```
 
-RK3588 小屏 Chromium 触摸/手机式布局：
+RK3588 小屏 Chromium 触摸/手机式布局（包含 Android Mobile User-Agent）：
 
 ```bash
 scripts/install_chrome_mobile_mode.sh
 ```
+
+启动包装器会按当前 Chromium 主版本生成移动端 UA；可用 `FAY_CHROME_SCALE` 调整缩放，或用
+`FAY_CHROME_USER_AGENT` 覆盖默认 UA。
 
 ### 配置优先级
 
@@ -245,10 +250,11 @@ FAY_H265_QUALITY=14 scripts/run_pipeline.sh
 `H265_QUALITY` 在 MPP 下是固定 QP，在 libx265 下是 CRF；数值越低质量越高、文件越大。默认 18 是
 高质量与体积/性能的折中，并非数学无损。严格无损选择 `ffv1`，完全未编码选择 `raw`。
 
-编码帧率可由 `VIDEO_FPS`/`--video-fps` 配置，但必须等于相机真实输出帧率。当前设备虽在
-`VIDIOC_ENUM_FMT` 中声明 50 FPS，实测满分辨率请求返回 0-byte error buffer，半分辨率请求仍以
-25 FPS 输出；VIKit 满分辨率 50 配置会 `Stereo timeout`。因此正式配置保持 25 FPS。更换硬件/固件
-后，应先用 V4L2 buffer 时间戳验证真实帧率，再提高该值。
+编码帧率可由 `VIDEO_FPS`/`--video-fps` 配置，但必须等于相机真实输出帧率。当前设备的 50 FPS
+已分别走两条链路验证：V4L2 满分辨率返回 0-byte error buffer，半分辨率仍以 25 FPS 输出；VIKit
+SDK 满分辨率没有图像 callback，并在约 2 秒后报 `Stereo timeout`（IMU callback 仍正常）。因此
+限制来自当前相机/固件，而不是 MPP 编码器，正式配置保持 25 FPS。更换硬件/固件后，应先用 V4L2
+buffer 时间戳和 SDK callback 计数验证真实帧率，再提高该值。
 
 ## 每次录制的数据
 
