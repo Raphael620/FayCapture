@@ -106,6 +106,7 @@ target_link_libraries(fay_capture_depth_sdk INTERFACE
 
 add_executable(fay_capture
     src/main.cpp
+    src/control_server.cpp
     src/capture_service.cpp
     src/recorder.cpp
     src/ffv1_encoder.cpp
@@ -117,6 +118,12 @@ add_executable(fay_capture
 add_executable(fay_preview
     src/preview_server.cpp
     src/preview_shm.cpp
+    src/vio_input_shm.cpp
+)
+
+add_executable(fay_algorithm_supervisor
+    src/algorithm_supervisor.cpp
+    src/control_server.cpp
 )
 
 add_executable(fay_preview_publish_image
@@ -150,6 +157,8 @@ target_link_libraries(fay_preview PRIVATE
     Threads::Threads
     ${OpenCV_LIBS}
 )
+target_include_directories(fay_algorithm_supervisor PRIVATE include)
+target_link_libraries(fay_algorithm_supervisor PRIVATE Threads::Threads)
 target_include_directories(fay_preview_publish_image PRIVATE
     include "${FAYS_SDK_ROOT}/include")
 target_link_libraries(fay_preview_publish_image PRIVATE ${OpenCV_LIBS})
@@ -168,6 +177,9 @@ target_compile_options(fay_capture PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 target_compile_options(fay_preview PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+)
+target_compile_options(fay_algorithm_supervisor PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 target_compile_options(fay_vio_lk_pnp PRIVATE

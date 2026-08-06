@@ -6,10 +6,12 @@ FayCapture 的首要目标是让传感器采集保持独立、可预测。相机
 ## 数据流
 
 ```text
-image callback ─► fixed frame pool ─► recorder thread ─┬─► raw writer
-                                                        ├─► FFV1 encoder
+image callback ─► fixed frame pool ─► recorder thread ─┬─► raw / FFV1 / MPP writer
                                                         ├─► preview shared memory ─► fay_preview ─► MJPEG
-IMU callback   ─► fixed SPSC IMU ring ────────────────┴─► VIO shared-memory rings ─► one VIO process
+                                                        │                         └─► Hand Tracker
+IMU callback   ─► fixed SPSC IMU ring ────────────────┴─► VIO shared-memory rings ─► Basalt
+                                                                                     ▲
+fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ───────────────────┘
 ```
 
 `recorder thread` 是数据扇出点。虽然名称保留为 recorder，它在 `preview` 模式中不写盘，仍负责按
@@ -21,7 +23,9 @@ IMU callback   ─► fixed SPSC IMU ring ────────────�
 | --- | --- | --- | --- |
 | `fay_capture` | SDK 生命周期、采集、排序、记录、发布共享内存 | 固定图像池 + SPSC IMU 环 | SDK 回调中编码、I/O、网络、VIO |
 | `fay_preview` | JPEG、MJPEG HTTP、状态和轨迹页面 | latest-frame，仅保留最新图像 | 回压采集端或读取 VIO 输入环 |
+| `fay_algorithm_supervisor` | VIO/Hand 生命周期、重初始化、状态和异常退出码 | 不处理传感器数据 | 承担采集、图像算法或网页渲染 |
 | `fay_vio_*` | 读取时间同步的双目/IMU 并写轨迹 | 独立图像 / IMU 共享内存环 | 阻塞或控制采集端 |
+| `fay_hand_tracker` | latest-frame RKNN 双目手部检测与三角化 | 只读 Preview 共享内存 | 反压采集或与 VIO 交叉调度左右目 |
 | FFV1 子进程 | 无损压缩 | 独立预分配、有界队列 | 占用 SDK 回调或主记录队列 |
 
 ## 时间与同步
@@ -40,6 +44,8 @@ IMU callback   ─► fixed SPSC IMU ring ────────────�
 | IMU 队列满 | 丢弃该 IMU 样本并计数 |
 | FFV1 队列满或编码器失败 | 仅丢弃视频编码消费者帧；原始采集与预览继续 |
 | VIO 落后 | VIO 自身检测共享内存覆盖并跳帧；采集端不等待 |
+| UI 关闭空间计算 | 监管进程停止 Basalt 和 Hand；采集、录制和预览保持运行 |
+| UI 再次开启空间计算 | 创建新的算法进程和 VIO 分段；传感器时间线不重启 |
 | 浏览器慢或断开 | 仅影响对应 HTTP 客户端；预览进程可独立重启 |
 | 可用磁盘低于阈值 | `raw` / `ffv1` 正常停止，`preview` 不受影响 |
 

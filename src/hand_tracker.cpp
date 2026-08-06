@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -42,9 +43,10 @@ struct Options {
     std::filesystem::path calibration_path;
     std::filesystem::path output_path;
     std::filesystem::path status_path = "/tmp/fay_hand_status.json";
-    double maximum_fps = 15.0;
+    double maximum_fps = 20.0;
     float detector_threshold = 0.40F;
     float presence_threshold = 0.45F;
+    std::uint32_t detector_interval = 5U;
 };
 
 struct StereoCalibration {
@@ -69,14 +71,28 @@ struct PalmRegion {
     float center_y = 0.0F;
     float side = 0.0F;
     cv::Rect2f detector_box;
+    float rotation_degrees = 0.0F;
 };
 
 struct Hand2d {
     std::array<cv::Point2f, 21> points{};
     std::array<cv::Vec3f, 21> world_points{};
+    cv::Rect2f detector_box;
     float detector_score = 0.0F;
     float presence = 0.0F;
     float right_hand_score = 0.0F;
+};
+
+struct HandPerformance {
+    double detector_ms = 0.0;
+    double landmark_ms = 0.0;
+    double geometry_ms = 0.0;
+    double processing_ms = 0.0;
+    double rate_hz = 0.0;
+    std::size_t detector_candidates_left = 0;
+    std::size_t detector_candidates_right = 0;
+    std::size_t landmark_inferences = 0;
+    bool detector_ran = true;
 };
 
 struct StereoHand {
@@ -90,6 +106,7 @@ struct StereoHand {
     double shape_error_m = std::numeric_limits<double>::infinity();
     double model_span_m = 0.0;
     double cost = 0.0;
+    bool model_fitted = false;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -109,13 +126,17 @@ Options parse_options(int argc, char** argv) {
         else if (argument == "--max-fps") options.maximum_fps = std::stod(next());
         else if (argument == "--detector-threshold") options.detector_threshold = std::stof(next());
         else if (argument == "--presence-threshold") options.presence_threshold = std::stof(next());
+        else if (argument == "--detector-interval") {
+            options.detector_interval = static_cast<std::uint32_t>(std::stoul(next()));
+        }
         else if (argument == "-h" || argument == "--help") {
             std::cout << "Usage: " << argv[0]
                       << " --detector MODEL --landmark MODEL --calib YAML [options]\n"
                       << "  --shm NAME              Full-resolution latest-frame shared memory\n"
                       << "  --output FILE           Optional timestamped JSONL recording\n"
                       << "  --status FILE           Atomic live JSON (default: /tmp/fay_hand_status.json)\n"
-                      << "  --max-fps FPS           Processing cap (default: 15)\n";
+                      << "  --max-fps FPS           Processing cap (default: 20)\n"
+                      << "  --detector-interval N   Detect every N tracked frames (default: 5)\n";
             std::exit(EXIT_SUCCESS);
         } else {
             throw std::runtime_error("unknown argument: " + argument);
@@ -123,6 +144,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.detector_path.empty() || options.landmark_path.empty() ||
         options.calibration_path.empty() || options.maximum_fps <= 0.0 ||
+        options.detector_interval == 0U ||
         options.detector_threshold <= 0.0F || options.detector_threshold >= 1.0F ||
         options.presence_threshold <= 0.0F || options.presence_threshold >= 1.0F) {
         throw std::runtime_error("models, calibration, and valid thresholds are required");
@@ -294,9 +316,10 @@ private:
     std::vector<cv::Point2f> anchors_;
 };
 
-std::vector<Hand2d> detect_hands(const cv::Mat& image, fay_capture::RknnModel& detector,
-                                 fay_capture::RknnModel& landmark, const PalmDecoder& decoder,
-                                 const Options& options, std::string& error) {
+std::vector<PalmRegion> detect_palms(const cv::Mat& image,
+                                     fay_capture::RknnModel& detector,
+                                     const PalmDecoder& decoder,
+                                     const Options& options, std::string& error) {
     Letterbox detector_input = letterbox_rgb(image, 192, 192);
     std::vector<std::vector<float>> detector_output;
     if (!detector.infer(detector_input.pixels.ptr<std::uint8_t>(),
@@ -306,15 +329,30 @@ std::vector<Hand2d> detect_hands(const cv::Mat& image, fay_capture::RknnModel& d
     }
     std::size_t regression_index = detector_output[0].size() == 2016U * 18U ? 0U : 1U;
     const std::size_t score_index = 1U - regression_index;
-    const auto palms = decoder.decode(detector_output[regression_index], detector_output[score_index],
-                                      options.detector_threshold, detector_input,
-                                      image.cols, image.rows);
+    return decoder.decode(detector_output[regression_index], detector_output[score_index],
+                          options.detector_threshold, detector_input,
+                          image.cols, image.rows);
+}
+
+std::vector<Hand2d> run_landmarks(const cv::Mat& image,
+                                  const std::vector<PalmRegion>& palms,
+                                  fay_capture::RknnModel& landmark,
+                                  const Options& options, std::string& error) {
     std::vector<Hand2d> hands;
     for (const PalmRegion& palm : palms) {
-        const int crop_side = std::max(8, static_cast<int>(std::lround(palm.side)));
+        const double crop_side = std::max(8.0, static_cast<double>(palm.side));
+        const double crop_scale = 224.0 / crop_side;
+        const double radians = static_cast<double>(palm.rotation_degrees) * CV_PI / 180.0;
+        const double alpha = crop_scale * std::cos(radians);
+        const double beta = crop_scale * std::sin(radians);
+        const cv::Matx23d source_to_crop{
+            alpha, beta, 112.0 - alpha * palm.center_x - beta * palm.center_y,
+            -beta, alpha, 112.0 + beta * palm.center_x - alpha * palm.center_y};
+        cv::Matx23d crop_to_source{};
+        cv::invertAffineTransform(source_to_crop, crop_to_source);
         cv::Mat crop;
-        cv::getRectSubPix(image, {crop_side, crop_side}, {palm.center_x, palm.center_y}, crop);
-        cv::resize(crop, crop, {224, 224}, 0.0, 0.0, cv::INTER_LINEAR);
+        cv::warpAffine(image, crop, source_to_crop, {224, 224}, cv::INTER_LINEAR,
+                       cv::BORDER_CONSTANT, cv::Scalar::all(0));
         cv::cvtColor(crop, crop, cv::COLOR_BGR2RGB);
         std::vector<std::vector<float>> output;
         if (!landmark.infer(crop.ptr<std::uint8_t>(), crop.total() * crop.elemSize(), output, error) ||
@@ -324,6 +362,7 @@ std::vector<Hand2d> detect_hands(const cv::Mat& image, fay_capture::RknnModel& d
         const float presence = probability(output[1][0]);
         if (presence < options.presence_threshold) continue;
         Hand2d hand;
+        hand.detector_box = palm.detector_box;
         hand.detector_score = palm.score;
         hand.presence = presence;
         hand.right_hand_score = probability(output[2][0]);
@@ -335,14 +374,51 @@ std::vector<Hand2d> detect_hands(const cv::Mat& image, fay_capture::RknnModel& d
                 y *= 224.0F;
             }
             hand.points[point] = {
-                palm.center_x - palm.side * 0.5F + x * palm.side / 224.0F,
-                palm.center_y - palm.side * 0.5F + y * palm.side / 224.0F};
+                static_cast<float>(crop_to_source(0, 0) * x + crop_to_source(0, 1) * y +
+                                   crop_to_source(0, 2)),
+                static_cast<float>(crop_to_source(1, 0) * x + crop_to_source(1, 1) * y +
+                                   crop_to_source(1, 2))};
             hand.world_points[point] = {output[3][point * 3U], output[3][point * 3U + 1U],
                                         output[3][point * 3U + 2U]};
         }
         hands.push_back(hand);
     }
     return hands;
+}
+
+std::vector<PalmRegion> tracked_regions(const std::vector<Hand2d>& hands,
+                                        int image_width, int image_height) {
+    std::vector<PalmRegion> regions;
+    regions.reserve(hands.size());
+    const cv::Rect2f image_bounds{0.0F, 0.0F, static_cast<float>(image_width),
+                                  static_cast<float>(image_height)};
+    for (const Hand2d& hand : hands) {
+        float minimum_x = std::numeric_limits<float>::max();
+        float minimum_y = std::numeric_limits<float>::max();
+        float maximum_x = std::numeric_limits<float>::lowest();
+        float maximum_y = std::numeric_limits<float>::lowest();
+        for (const cv::Point2f& point : hand.points) {
+            minimum_x = std::min(minimum_x, point.x);
+            minimum_y = std::min(minimum_y, point.y);
+            maximum_x = std::max(maximum_x, point.x);
+            maximum_y = std::max(maximum_y, point.y);
+        }
+        cv::Rect2f hand_box{minimum_x, minimum_y, maximum_x - minimum_x,
+                            maximum_y - minimum_y};
+        hand_box &= image_bounds;
+        if (hand_box.width < 4.0F || hand_box.height < 4.0F) continue;
+        const float side = std::max(hand_box.width, hand_box.height) * 1.45F;
+        const cv::Point2f direction = hand.points[9] - hand.points[0];
+        float rotation = static_cast<float>(
+            std::atan2(direction.y, direction.x) * 180.0 / CV_PI + 90.0);
+        while (rotation > 180.0F) rotation -= 360.0F;
+        while (rotation < -180.0F) rotation += 360.0F;
+        regions.push_back(PalmRegion{hand.detector_score,
+                                     (minimum_x + maximum_x) * 0.5F,
+                                     (minimum_y + maximum_y) * 0.5F,
+                                     side, hand_box, rotation});
+    }
+    return regions;
 }
 
 StereoHand triangulate(const Hand2d& left, const Hand2d& right,
@@ -461,15 +537,22 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                     static_cast<std::ptrdiff_t>(shape_errors.size() / 2U);
                 std::nth_element(shape_errors.begin(), middle, shape_errors.end());
                 result.shape_error_m = *middle;
-                result.points = model_points;
-                result.valid.fill(true);
-                result.valid_count = result.points.size();
+                // Prefer the coherent landmark-model shape when it agrees with the
+                // stereo rays.  A failed model fit must not discard an otherwise
+                // complete and geometrically sound 21-point stereo reconstruction.
+                if (result.shape_error_m < 0.12) {
+                    result.points = model_points;
+                    result.valid.fill(true);
+                    result.valid_count = result.points.size();
+                    result.model_fitted = true;
+                }
             }
         }
     }
     const double handedness_penalty =
         std::abs(left.right_hand_score - right.right_hand_score) > 0.6F ? 0.03 : 0.0;
-    result.cost = result.mean_ray_error_m + result.shape_error_m + handedness_penalty +
+    const double shape_cost = result.model_fitted ? result.shape_error_m : 0.05;
+    result.cost = result.mean_ray_error_m + shape_cost + handedness_penalty +
                   static_cast<double>(21U - result.stereo_valid_count) * 0.003;
     return result;
 }
@@ -482,8 +565,12 @@ std::vector<StereoHand> pair_hands(const std::vector<Hand2d>& left,
         for (std::size_t right_index = 0; right_index < right.size(); ++right_index) {
             StereoHand candidate = triangulate(left[left_index], right[right_index], calibration,
                                                 left_index, right_index);
-            if (candidate.stereo_valid_count >= 15U && candidate.valid_count == 21U &&
-                candidate.shape_error_m < 0.12) {
+            const bool coherent_model = candidate.model_fitted &&
+                                        candidate.stereo_valid_count >= 15U;
+            const bool complete_direct_stereo = candidate.stereo_valid_count == 21U &&
+                                                candidate.mean_ray_error_m < 0.05;
+            if (candidate.valid_count == 21U &&
+                (coherent_model || complete_direct_stereo)) {
                 candidates.push_back(candidate);
             }
         }
@@ -504,20 +591,57 @@ std::vector<StereoHand> pair_hands(const std::vector<Hand2d>& left,
     return result;
 }
 
+void append_image_hands(std::ostringstream& out, const std::vector<Hand2d>& hands) {
+    out << '[';
+    for (std::size_t hand_index = 0; hand_index < hands.size(); ++hand_index) {
+        if (hand_index != 0U) out << ',';
+        const Hand2d& hand = hands[hand_index];
+        out << "{\"id\":" << hand_index << ",\"handedness\":\""
+            << (hand.right_hand_score >= 0.5F ? "right" : "left")
+            << "\",\"right_hand_score\":" << hand.right_hand_score
+            << ",\"confidence\":" << std::min(hand.detector_score, hand.presence)
+            << ",\"box\":[" << hand.detector_box.x << ',' << hand.detector_box.y << ','
+            << hand.detector_box.width << ',' << hand.detector_box.height
+            << "],\"landmarks\":[";
+        for (std::size_t point = 0; point < hand.points.size(); ++point) {
+            if (point != 0U) out << ',';
+            out << '[' << hand.points[point].x << ',' << hand.points[point].y << ']';
+        }
+        out << "]}";
+    }
+    out << ']';
+}
+
 std::string make_json(const fay_capture::PreviewFrame& frame,
                       const std::vector<Hand2d>& left, const std::vector<Hand2d>& right,
-                      const std::vector<StereoHand>& stereo, double processing_ms,
+                      const std::vector<StereoHand>& stereo,
+                      const HandPerformance& performance,
                       std::uint64_t frames_skipped) {
     std::ostringstream out;
-    out << std::setprecision(9) << "{\"schema_version\":1,\"coordinate_frame\":\"camera0\""
+    out << std::setprecision(9) << "{\"schema_version\":2,\"coordinate_frame\":\"camera0\""
         << ",\"units\":\"metres\",\"frame_sequence\":" << frame.metadata.stream_sequence
         << ",\"sdk_sequence\":" << frame.metadata.sdk_sequence
+        << ",\"image_width\":" << frame.metadata.width
+        << ",\"eye_height\":" << frame.metadata.height / 2U
         << ",\"image_timestamp_ns\":" << frame.metadata.sensor_timestamp_ns
         << ",\"processed_monotonic_ns\":" << fay_capture::monotonic_now_ns()
-        << ",\"processing_ms\":" << processing_ms
+        << ",\"processing_ms\":" << performance.processing_ms
+        << ",\"detector_ms\":" << performance.detector_ms
+        << ",\"landmark_ms\":" << performance.landmark_ms
+        << ",\"geometry_ms\":" << performance.geometry_ms
+        << ",\"rate_hz\":" << performance.rate_hz
+        << ",\"detector_ran\":" << (performance.detector_ran ? "true" : "false")
+        << ",\"detector_candidates_left\":" << performance.detector_candidates_left
+        << ",\"detector_candidates_right\":" << performance.detector_candidates_right
+        << ",\"landmark_inferences\":" << performance.landmark_inferences
         << ",\"frames_skipped\":" << frames_skipped
         << ",\"detections_left\":" << left.size()
-        << ",\"detections_right\":" << right.size() << ",\"hands\":[";
+        << ",\"detections_right\":" << right.size()
+        << ",\"image_hands\":{\"left\":";
+    append_image_hands(out, left);
+    out << ",\"right\":";
+    append_image_hands(out, right);
+    out << "},\"hands\":[";
     for (std::size_t hand_index = 0; hand_index < stereo.size(); ++hand_index) {
         if (hand_index != 0U) out << ',';
         const StereoHand& hand = stereo[hand_index];
@@ -529,7 +653,11 @@ std::string make_json(const fay_capture::PreviewFrame& frame,
             << ",\"valid_points\":" << hand.valid_count
             << ",\"stereo_valid_points\":" << hand.stereo_valid_count
             << ",\"mean_ray_error_m\":" << hand.mean_ray_error_m
-            << ",\"shape_error_m\":" << hand.shape_error_m
+            << ",\"shape_error_m\":";
+        if (std::isfinite(hand.shape_error_m)) out << hand.shape_error_m;
+        else out << "null";
+        out << ",\"geometry_source\":\""
+            << (hand.model_fitted ? "stereo_anchored_model" : "direct_stereo") << '"'
             << ",\"model_span_raw\":" << hand.model_span_m << ",\"landmarks\":[";
         for (std::size_t point = 0; point < hand.points.size(); ++point) {
             if (point != 0U) out << ',';
@@ -572,14 +700,18 @@ int main(int argc, char** argv) {
         fay_capture::PreviewReader reader(options.shm_name);
         std::string error;
         if (!reader.open(error)) throw std::runtime_error(error + "; start fay_capture first");
-        fay_capture::RknnModel detector;
-        fay_capture::RknnModel landmark;
-        if (!detector.open(options.detector_path, RKNN_NPU_CORE_0, error) ||
-            !landmark.open(options.landmark_path, RKNN_NPU_CORE_1, error)) {
+        std::array<fay_capture::RknnModel, 2> detectors;
+        std::array<fay_capture::RknnModel, 2> landmarks;
+        if (!detectors[0].open(options.detector_path, RKNN_NPU_CORE_0, error) ||
+            !detectors[1].open(options.detector_path, RKNN_NPU_CORE_1, error) ||
+            !landmarks[0].open(options.landmark_path, RKNN_NPU_CORE_1, error) ||
+            !landmarks[1].open(options.landmark_path, RKNN_NPU_CORE_2, error)) {
             throw std::runtime_error(error);
         }
-        if (detector.input_width() != 192U || detector.input_height() != 192U ||
-            landmark.input_width() != 224U || landmark.input_height() != 224U) {
+        if (detectors[0].input_width() != 192U || detectors[0].input_height() != 192U ||
+            detectors[1].input_width() != 192U || detectors[1].input_height() != 192U ||
+            landmarks[0].input_width() != 224U || landmarks[0].input_height() != 224U ||
+            landmarks[1].input_width() != 224U || landmarks[1].input_height() != 224U) {
             throw std::runtime_error("unexpected RKNN model input dimensions");
         }
         const StereoCalibration factory_calibration = load_calibration(options.calibration_path);
@@ -595,6 +727,10 @@ int main(int argc, char** argv) {
         std::uint64_t processed = 0;
         std::uint64_t skipped = 0;
         double average_ms = 0.0;
+        double rate_hz = 0.0;
+        std::array<std::vector<PalmRegion>, 2> tracking_regions;
+        std::uint32_t tracked_frames_since_detector = options.detector_interval;
+        std::chrono::steady_clock::time_point last_completed;
         const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(1.0 / options.maximum_fps));
         auto next_frame_time = std::chrono::steady_clock::now();
@@ -635,20 +771,84 @@ int main(int argc, char** argv) {
                     bgr[eye] = eyes[eye];
                 }
             }
-            std::vector<Hand2d> left = detect_hands(bgr[0], detector, landmark, decoder,
-                                                    options, error);
-            if (!error.empty()) throw std::runtime_error(error);
-            std::vector<Hand2d> right = detect_hands(bgr[1], detector, landmark, decoder,
-                                                     options, error);
-            if (!error.empty()) throw std::runtime_error(error);
+            HandPerformance performance;
+            std::array<std::vector<PalmRegion>, 2> palms;
+            const bool have_stereo_tracks = !tracking_regions[0].empty() &&
+                                            !tracking_regions[1].empty();
+            performance.detector_ran = !have_stereo_tracks ||
+                                       tracked_frames_since_detector >= options.detector_interval;
+            if (performance.detector_ran) {
+                std::array<std::string, 2> detector_errors;
+                const auto detector_started = std::chrono::steady_clock::now();
+                auto right_detector = std::async(std::launch::async, [&] {
+                    return detect_palms(bgr[1], detectors[1], decoder, options,
+                                        detector_errors[1]);
+                });
+                palms[0] = detect_palms(bgr[0], detectors[0], decoder, options,
+                                        detector_errors[0]);
+                palms[1] = right_detector.get();
+                performance.detector_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - detector_started).count();
+                if (!detector_errors[0].empty()) throw std::runtime_error(detector_errors[0]);
+                if (!detector_errors[1].empty()) throw std::runtime_error(detector_errors[1]);
+                performance.detector_candidates_left = palms[0].size();
+                performance.detector_candidates_right = palms[1].size();
+                tracked_frames_since_detector = 0U;
+            } else {
+                palms = tracking_regions;
+                ++tracked_frames_since_detector;
+            }
+            performance.landmark_inferences = palms[0].size() + palms[1].size();
+
+            std::array<std::vector<Hand2d>, 2> image_hands;
+            std::array<std::string, 2> landmark_errors;
+            const auto landmark_started = std::chrono::steady_clock::now();
+            std::future<std::vector<Hand2d>> right_landmarks;
+            if (!palms[1].empty()) {
+                right_landmarks = std::async(std::launch::async, [&] {
+                    return run_landmarks(bgr[1], palms[1], landmarks[1], options,
+                                         landmark_errors[1]);
+                });
+            }
+            if (!palms[0].empty()) {
+                image_hands[0] = run_landmarks(bgr[0], palms[0], landmarks[0], options,
+                                               landmark_errors[0]);
+            }
+            if (right_landmarks.valid()) image_hands[1] = right_landmarks.get();
+            performance.landmark_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - landmark_started).count();
+            if (!landmark_errors[0].empty()) throw std::runtime_error(landmark_errors[0]);
+            if (!landmark_errors[1].empty()) throw std::runtime_error(landmark_errors[1]);
+            for (std::size_t eye = 0; eye < tracking_regions.size(); ++eye) {
+                tracking_regions[eye] = tracked_regions(image_hands[eye], bgr[eye].cols,
+                                                        bgr[eye].rows);
+            }
+
+            const auto geometry_started = std::chrono::steady_clock::now();
             const StereoCalibration calibration =
                 scaled_calibration(factory_calibration, stacked.cols, eye_height);
-            const std::vector<StereoHand> stereo = pair_hands(left, right, calibration);
-            const double processing_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - started).count();
-            average_ms = processed == 0U ? processing_ms : 0.95 * average_ms + 0.05 * processing_ms;
+            const std::vector<StereoHand> stereo =
+                pair_hands(image_hands[0], image_hands[1], calibration);
+            performance.geometry_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - geometry_started).count();
+            const auto completed = std::chrono::steady_clock::now();
+            performance.processing_ms = std::chrono::duration<double, std::milli>(
+                completed - started).count();
+            if (last_completed.time_since_epoch().count() != 0) {
+                const double seconds = std::chrono::duration<double>(completed - last_completed).count();
+                if (seconds > 0.0) {
+                    const double instantaneous_rate = 1.0 / seconds;
+                    rate_hz = rate_hz == 0.0 ? instantaneous_rate
+                                             : 0.9 * rate_hz + 0.1 * instantaneous_rate;
+                }
+            }
+            last_completed = completed;
+            performance.rate_hz = rate_hz;
+            average_ms = processed == 0U ? performance.processing_ms
+                                         : 0.95 * average_ms + 0.05 * performance.processing_ms;
             ++processed;
-            const std::string payload = make_json(frame, left, right, stereo, processing_ms, skipped);
+            const std::string payload = make_json(frame, image_hands[0], image_hands[1],
+                                                  stereo, performance, skipped);
             write_atomic(options.status_path, payload);
             if (recording.is_open()) {
                 recording << payload << '\n';
@@ -656,10 +856,17 @@ int main(int argc, char** argv) {
             }
             if (processed % 15U == 0U) {
                 std::cerr << "Hand: frames=" << processed << " skipped=" << skipped
-                          << " detections=" << left.size() << '/' << right.size()
+                          << " candidates=" << palms[0].size() << '/' << palms[1].size()
+                          << " detections=" << image_hands[0].size() << '/'
+                          << image_hands[1].size()
+                          << " source=" << (performance.detector_ran ? "detect" : "track")
                           << " stereo=" << stereo.size() << " processing=" << std::fixed
-                          << std::setprecision(1) << processing_ms << " ms avg=" << average_ms
-                          << " ms\n";
+                          << std::setprecision(1) << performance.processing_ms
+                          << " ms detector=" << performance.detector_ms
+                          << " ms landmark=" << performance.landmark_ms
+                          << " ms geometry=" << performance.geometry_ms
+                          << " ms rate=" << performance.rate_hz
+                          << " Hz avg=" << average_ms << " ms\n";
             }
         }
         if (recording.is_open()) recording.flush();

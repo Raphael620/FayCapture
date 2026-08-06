@@ -10,7 +10,7 @@
 ```bash
 taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
   --mode preview --duration 0 \
-  --preview-shm /fay_capture_preview --preview-fps 10 \
+  --preview-shm /fay_capture_preview --preview-fps 25 \
   --vio-shm /fay_capture_vio
 
 ./build/fay_preview --shm /fay_capture_preview --port 8001 \
@@ -23,11 +23,93 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
 | --- | --- |
 | `/` | 双目 MJPEG 与可选轨迹页面 |
 | `/health` | 最新帧状态、帧序号与年龄 |
+| `/api/status` | 采集健康状态、录制状态和会话计数 |
+| `/api/imu` | 最新 IMU、姿态和速率 |
+| `/api/hands` | 最新 Hand Tracker JSON |
+| `/api/spatial/status` | 空间计算总开关、代次和 VIO/Hand 子进程状态 |
+| `/events` | IMU 30 Hz、Hand 20 Hz、VIO 20 Hz 的持久 SSE 事件流 |
+| `/api/recording/start` / `/api/recording/stop` | 通过 POST 启停 MPP 录制 |
+| `/api/spatial/start` / `/api/spatial/stop` | 初始化或停止 Basalt + RKNN Hand |
+| `/api/spatial/restart` | 算法异常时停止并重新初始化已配置的算法 |
+| `/api/capture/stop` | 通过 POST 关闭采集服务 |
 | `/vio/trajectory` | 最近最多 750 个轨迹点 |
 | `/vio/status` | VIO 算法名、帧数、跳帧和处理时间 |
 
 若页面显示 `No current capture`，先检查采集进程是否存在、`/health` 的 `age_ms` 是否持续增长，以及
 共享内存名称是否一致。预览会保留最后一帧；这不是实时图像。
+
+## RK3588 联合启动与网页控制
+
+推荐使用统一启动脚本。它让采集、算法监管、Basalt、Hand Tracker 和预览保持独立进程，并固定已经
+实测的 CPU 亲和性。默认配置 `config/pipeline_rk3588.conf` 使用 `preview` 启动，不写盘；在网页按
+`Start recording` 后才启动 MPP 录制。
+
+```bash
+cd /home/pi/FayCapture
+scripts/run_rk3588_pipeline.sh
+```
+
+空间计算启动配置如下，全部默认启用：
+
+```text
+SPATIAL_ENABLED=1
+VIO_ENABLED=1
+HAND_ENABLED=1
+```
+
+配置优先级为“命令行参数 > `FAY_*` 环境变量 > `config/pipeline_rk3588.conf` > 内置默认值”。例如：
+
+```bash
+# 启动采集和网页，但等待用户在网页开启全部空间计算
+scripts/run_rk3588_pipeline.sh --disable-spatial
+
+# 只允许 Basalt；网页总开关不会启动 Hand Tracker
+scripts/run_rk3588_pipeline.sh --enable-spatial --enable-vio --disable-hand
+
+# 环境变量形式仍然支持
+FAY_ENABLE_SPATIAL=1 FAY_ENABLE_VIO=0 FAY_ENABLE_HAND=1 \
+  scripts/run_rk3588_pipeline.sh
+```
+
+`SPATIAL_ENABLED` 是初始总开关；网页可在运行期改变它。`VIO_ENABLED` 和 `HAND_ENABLED` 是本次
+启动的独立许可：配置为 `0` 的算法不会被网页总开关启动，需要修改配置或启动参数后重启流水线。
+关闭空间计算只终止两个算法子进程，不停止 SDK、双目、IMU、MPP 录制或 MJPEG。再次开启会创建
+新的 Basalt/RKNN 进程和初始化原点；`vio.csv` 使用 `# spatial-generation N` 标记每个 VIO 分段，
+历史数据不会因重新初始化而被覆盖。
+
+打开 `http://192.168.1.3:8001/` 后，`Start recording` / `Stop recording` 控制当前会话，
+`Stop capture` 关闭采集服务。对应的本机控制 socket 默认是
+`/tmp/fay_capture_control.sock`，命令为 `status`、`start_recording mpp`、`stop_recording`
+和 `shutdown`。算法监管 socket 是 `/tmp/fay_algorithm_control.sock`，命令为 `status`、`start`、
+`stop`、`restart` 和 `shutdown`。重启 `fay_preview` 不会停止采集、VIO 或 Hand Tracker。
+
+页面的双目 MJPEG 是质量 80、宽度上限 1600 的监控预览；录制文件由独立 MPP H.265 编码器产生，
+两者参数和数据路径互不相同。
+
+网页实时遥测使用一条持久 SSE 连接，而不是让 IMU 等待 VIO 或为每次刷新新建 HTTP 连接。服务端
+分别以约 30/20/20 Hz 发布 IMU/Hand/VIO 最新状态，浏览器通过 `requestAnimationFrame` 绘图；
+完整 VIO 轨迹只按 4 Hz 更新。Hand 的 2D 框和 21 点会叠加到双目预览，左/右手使用不同颜色；
+空间视图只显示已进入相机 0 坐标系的 3D Hand 结果。
+
+### 开发板桌面一键启动
+
+首次安装或更新桌面快捷方式：
+
+```bash
+cd /home/pi/FayCapture
+scripts/install_desktop_launcher.sh
+```
+
+它在 `/home/pi/Desktop/FayCapture.desktop` 安装 `FaySense Capture` 图标。建议操作流程：
+
+1. 在 RK3588 屏幕双击 `FaySense Capture`。
+2. 浏览器打开或刷新 `http://192.168.1.3:8001/`。
+3. 按需控制空间计算和录制。
+4. 工作结束后点击 `Stop capture`；统一启动脚本会依次回收 Preview、算法监管、VIO 和 Hand。
+5. 下一次采集再次双击桌面图标，然后刷新浏览器。
+
+启动脚本使用 `/tmp/fay-runtime/pipeline.lock` 防止重复实例，连续双击只保留一套采集流水线。桌面启动
+诊断写入 `/tmp/fay-runtime/desktop-launch.log`；各进程日志位于同一目录。
 
 ## 记录会话
 
@@ -35,18 +117,19 @@ taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
 
 ```bash
 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
-  --mode raw --output /home/admin/captures --duration 30
+  --mode raw --output /home/pi/captures --duration 30
 ```
 
-### FFV1 无损视频
+### MPP H.265 近无损视频
 
 ```bash
 taskset -c 4,5 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
   --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
 ```
 
-FFV1 依赖系统 `ffmpeg`。视频编码在线程/子进程中执行；编码性能不足时只会丢弃视频消费者帧，
-不会反压 SDK 回调。压缩率受场景影响，不能将其当作固定容量规划依据。
+MPP 编码依赖板端 GStreamer `mpph265enc` 插件。视频编码在线程/子进程中执行；编码性能不足时
+只会丢弃视频消费者帧，不会反压 SDK 回调。固定 QP 越低画质越高、文件越大；压缩率受场景影响，
+不能将其当作固定容量规划依据。
 
 ### 会话文件
 
@@ -67,9 +150,9 @@ FFV1 依赖系统 `ffmpeg`。视频编码在线程/子进程中执行；编码�
 完成后进行完整性检查：
 
 ```bash
-python3 tools/inspect_session.py /home/admin/captures/<session>
-python3 tools/export_imu_csv.py /home/admin/captures/<session>
-python3 tools/extract_stereo_frame.py /home/admin/captures/<session> --index 100
+python3 tools/inspect_session.py /home/pi/captures/<session>
+python3 tools/export_imu_csv.py /home/pi/captures/<session>
+python3 tools/extract_stereo_frame.py /home/pi/captures/<session> --index 100
 ```
 
 ## Basalt VIO（推荐）
@@ -78,8 +161,8 @@ Basalt 使用原生 KB4 鱼眼模型和双目 + IMU 滑窗优化，是本项目�
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/admin/FaysSense_VI_Kit_Release-v3.9.0 \
-  -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/admin/basalt-monado
+  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0 \
+  -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/pi/basalt-rk
 cmake --build build --target fay_vio_basalt --parallel 1
 
 taskset -c 6,7 ./build/fay_vio_basalt --shm /fay_capture_vio \
@@ -106,15 +189,15 @@ ORB-SLAM3 使用 `IMU_STEREO` 和 KB4 双目设置。它具有 GPL-3.0-or-later 
 上游源码的 KB4 右目畸变读取存在问题；构建前必须应用本项目的受校验补丁并重编译上游库：
 
 ```bash
-python3 tools/patch_orbslam3_kb4.py /home/admin/ORB_SLAM3
+python3 tools/patch_orbslam3_kb4.py /home/pi/ORB_SLAM3
 ```
 
 然后以单线程构建适配器：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/admin/FaysSense_VI_Kit_Release-v3.9.0 \
-  -DFAY_ENABLE_ORB_SLAM3=ON -DORB_SLAM3_ROOT=/home/admin/ORB_SLAM3
+  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0 \
+  -DFAY_ENABLE_ORB_SLAM3=ON -DORB_SLAM3_ROOT=/home/pi/ORB_SLAM3
 cmake --build build --target fay_vio_orbslam3 --parallel 1
 ```
 
@@ -135,8 +218,9 @@ SAD 双目匹配和 PnP-RANSAC。它资源占用低，但没有滑窗 BA、闭�
 - RK3588 构建时使用 `--parallel 1`，最多 2；ORB-SLAM3 的无约束并发构建可能耗尽内存。
 - 同一时刻仅启动一个 `fay_vio_*` 进程。停止算法用 `Ctrl+C` 或 `SIGTERM`，不需要停止采集和预览。
 - NanoPi-M6 联合运行时：采集/MPP 使用 CPU 4–5，Basalt 使用 6–7，Hand 的 CPU 侧使用 0–3；
-  可直接使用 `scripts/run_rk3588_pipeline.sh`，或手工用 `taskset` 保持该分配。
-- `raw` / `ffv1` 消耗较快；开始长录制前先检查 `df -h` 和 `--min-free-gib`。
+  Preview 也固定在 0–3 并默认 `nice 10`，避免全幅 JPEG 编码抢占采集/VIO 大核。可直接使用
+  `scripts/run_rk3588_pipeline.sh`，或手工用 `taskset` 保持该分配。
+- `raw` / `ffv1` / `mpp` 消耗较快；开始长录制前先检查 `df -h` 和 `--min-free-gib`。
 - `scripts/tune_rk3588_runtime.sh` 仅用于临时 USB 缓冲 / DDR governor 调优，不写开机配置；应用前先了解
   当前系统策略。
 - 若出现 VIO 轨迹异常，先记录同一路径的 FFV1/RAW，并比对图像时间戳间隙、IMU 回退计数与已知距离。

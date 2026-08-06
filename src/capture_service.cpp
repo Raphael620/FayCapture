@@ -150,6 +150,7 @@ bool CaptureService::start(std::string& error) {
 
     const char* version = FAYS_VIK_GetVersion(handle_);
     const std::string sdk_version = version == nullptr ? "unknown" : version;
+    sdk_version_ = sdk_version;
     if (!recorder_.start(options_.config_path, sdk_version, error)) {
         (void)FAYS_VIK_DestroyHandle(handle_);
         handle_ = nullptr;
@@ -178,6 +179,25 @@ bool CaptureService::start(std::string& error) {
         return false;
     }
     return true;
+}
+
+bool CaptureService::start_recording(CaptureMode mode, std::string& error) {
+    if (handle_ == nullptr) {
+        error = "capture service is not running";
+        return false;
+    }
+    if (!recorder_.start_recording(options_.config_path, sdk_version_, mode, error)) {
+        return false;
+    }
+    if (!save_sensor_metadata(handle_, recorder_.session_directory(), error)) {
+        recorder_.stop_recording();
+        return false;
+    }
+    return true;
+}
+
+void CaptureService::stop_recording() {
+    recorder_.stop_recording();
 }
 
 void CaptureService::stop() {

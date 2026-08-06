@@ -42,6 +42,7 @@ struct Options {
     std::filesystem::path config_path;
     std::filesystem::path trajectory_path = "/tmp/fay_basalt_trajectory.csv";
     std::filesystem::path status_path = "/tmp/fay_basalt_status.json";
+    bool append_trajectory = false;
     int status_interval_ms = 1000;
 };
 
@@ -51,6 +52,7 @@ void usage(const char* executable) {
               << "  --calib PATH            Basalt KB4 calibration JSON\n"
               << "  --config PATH           Basalt VIO configuration JSON\n"
               << "  --trajectory PATH       Live CSV pose output (default: /tmp/fay_basalt_trajectory.csv)\n"
+              << "  --append                Append poses instead of truncating the trajectory\n"
               << "  --status PATH           Live VIO timing JSON (default: /tmp/fay_basalt_status.json)\n"
               << "  --status-interval MS    Console status period (default: 1000)\n";
 }
@@ -68,6 +70,7 @@ Options parse_options(int argc, char** argv) {
         else if (argument == "--config") options.config_path = next();
         else if (argument == "--trajectory") options.trajectory_path = next();
         else if (argument == "--status") options.status_path = next();
+        else if (argument == "--append") options.append_trajectory = true;
         else if (argument == "--status-interval") options.status_interval_ms = std::stoi(next());
         else if (argument == "-h" || argument == "--help") { usage(argv[0]); std::exit(EXIT_SUCCESS); }
         else throw std::runtime_error("unknown argument: " + argument);
@@ -162,7 +165,9 @@ int main(int argc, char** argv) {
         vio->out_state_queue = &states;
         vio->opt_flow_state_queue = &optical_flow->input_state_queue;
 
-        std::ofstream trajectory(options.trajectory_path, std::ios::out | std::ios::trunc);
+        const auto trajectory_mode = std::ios::out |
+            (options.append_trajectory ? std::ios::app : std::ios::trunc);
+        std::ofstream trajectory(options.trajectory_path, trajectory_mode);
         if (!trajectory.is_open()) throw std::runtime_error("cannot open trajectory output");
         trajectory << "timestamp_ns,px,py,pz,qx,qy,qz,qw\n";
         std::uint64_t frame_skipped = 0;

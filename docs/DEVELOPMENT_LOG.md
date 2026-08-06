@@ -165,3 +165,59 @@
   1470，session 状态为 complete。该分配已固化到 `scripts/run_rk3588_pipeline.sh`。
 - SDK 停止阶段仍可能输出 `stereo rgb output buffer is nullptr`，但当前 Release、gdb、UBSAN 启停
   测试均正常退出；后续长稳测试继续保留该日志和进程退出码监控。
+
+## 2026-08-05：控制通道、工业 Web 面板与实机回归
+
+- `fay_capture` 增加 Unix socket 控制服务，`fay_preview` 通过本机控制通道代理状态查询、MPP
+  录制启停和采集关闭；采集回调、Basalt、Hand Tracker 与预览仍保持独立进程边界。
+- Web 面板部署到 RK3588 的 `http://192.168.1.3:8001/`，包含双目实时画面、相机参数、IMU
+  六轴条形图、轻量姿态坐标轴、Basalt XYZ/轨迹、空间视图以及录制/停止控制。页面使用低负载
+  2D Canvas，不引入高 GPU 占用的 3D 引擎。
+- 采集控制回归会话 `/tmp/fay-control-record/20260805_102812_335`：304 帧、约 988 Hz IMU、
+  25 FPS，采集和 MPP 编码均为零丢帧，`inspect_session.py` PASS。
+- Web 预览 JPEG 仍为 quality 80、拼接宽度上限 1600；这只影响浏览器 MJPEG，不影响 MPP
+  录像和原始标定/IMU数据。按当前要求暂不修改预览压缩参数。
+- 桌面页面已实机验收；窄屏继续由 720 px 断点切换为单列布局。
+
+## 2026-08-05：Web 遥测刷新与 RKNN Hand 关键修正
+
+- IMU Telemetry/Attitude 已嵌入 Stereo Stream 下方；Telemetry 删除重复时间戳，Attitude 删除
+  RPY 图例。System Status 只保留 Recorded frames、VIO latency、Hand 3D；VIO 改为 45° corner
+  视图及单行 XYZ，Spatial View 改为从相机后上方沿相机 `+Z` 看向前方，两只手使用青/红区分。
+- 旧页面把全部数据放在一个 700 ms 轮询内，实际仅约 1.4 Hz。最终实现使用单条 SSE 持久连接，
+  IMU/Hand/VIO 独立以约 30/20/20 Hz 发布，完整轨迹 4 Hz，Canvas 使用
+  `requestAnimationFrame`。1.2 秒抓包得到 37/25/25 个对应事件；IMU 不再受 VIO 更新频率限制，
+  也避免了原先每秒约 90 次短连接和服务线程创建。
+- Hand Tracker 的左右目 Palm detector 使用独立 RKNN context 在 NPU core 0/1 并行，左右目
+  Landmark 使用 core 1/2 并行；没有 Palm 候选时不启动对应 Landmark。空场景总耗时由约
+  85–120 ms 降至约 31–35 ms，二阶段为 0 ms；有手时约 48–65 ms，实时输出约 14–16 Hz。
+- Hand live JSON 升级为 schema 2，记录 detector/landmark/geometry/总耗时、候选/检测数、左右目
+  2D 框和 21 点。网页把这些结果叠加在对应双目画面，并显示 Hand Hz、处理耗时和帧序号滞后。
+- 排查发现左右目同时检测到手时，大量完整有效的直接双目 21 点被后续手模型拟合阈值误删。抽样
+  112 帧中 111 帧具有完整直接三角化；修正后优先保留通过形状校验的 stereo-anchored model，
+  模型拟合失败但 21 点射线误差合格时回退到 direct stereo，并在 JSON 的 `geometry_source` 标明。
+  修正后实测窗口内左右目同时检测的 25 帧有 18 帧输出 3D，结果来源包含 13 次 direct stereo
+  和 10 次 stereo-anchored model（同帧可有多手）。
+- Preview 全幅 JPEG 编码约占一个 CPU 核。统一启动脚本现将其固定到 0–3 小核并默认 `nice 10`；
+  Capture/MPP 继续使用 4–5，Basalt 使用 6–7。最终运行中相机 24–25 FPS、IMU 约 980–1010 Hz、
+  采集队列零丢弃，板端热区约 55–61°C。
+
+## 2026-08-06：空间计算运行期开关与桌面一键启动
+
+- 新增无第三方依赖的 `fay_algorithm_supervisor`。它通过独立 Unix socket 管理 Basalt 与 RKNN
+  Hand 子进程；关闭空间计算不会触碰 `fay_capture`、共享内存、MPP 或 Preview，再次开启会重新
+  fork/exec 两个已配置算法并更新 `generation`、PID、启动次数和退出码。
+- Web 顶栏新增 `Disable/Enable spatial` 开关；VIO/Hand 关闭时面板与图像叠加明确显示 `OFF`，算法
+  异常时按钮变为 `Restart spatial`。接口新增 `/api/spatial/status|start|stop|restart`。
+- 新增 `config/pipeline_rk3588.conf`，默认 `SPATIAL_ENABLED=VIO_ENABLED=HAND_ENABLED=1`；统一启动
+  脚本支持 `--enable/disable-spatial`、`--enable/disable-vio`、`--enable/disable-hand` 以及对应
+  `FAY_ENABLE_*` 环境变量。优先级固定为命令行、环境变量、配置文件、内置默认。
+- Basalt 新增 `--append`，监管进程在每次初始化前向 `vio.csv` 写入
+  `# spatial-generation N`。Preview 只绘制最新分段，记录文件保留所有分段；Hand JSONL 原本即为
+  append，因此算法切换不会覆盖此前的带时间戳结果。
+- 实机以 `--disable-spatial` 启动时，采集稳定为 25 FPS、算法 PID 均不存在。网页开启后 generation 1
+  的 Basalt/Hand PID 为 488177/488178；关闭期间相机序号由 1477 增至 1512 且 `live=true`；再次
+  开启后 generation 2 PID 变为 489179/489180。浏览器按钮实测完成关闭/开启，VIO 和 Hand 均恢复。
+- 新增 `/home/pi/Desktop/FayCapture.desktop` 和 `start_faycapture_desktop.sh`。启动脚本使用 `flock`
+  防重入；连续执行桌面入口只产生一套 Capture/Supervisor/Preview/VIO/Hand。浏览器 `Stop capture`
+  后所有进程正常返回 0、PID 文件清理，最终板端温度 35.2°C。

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <optional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -65,9 +66,15 @@ public:
 
     bool start(const std::filesystem::path& config_path, const std::string& sdk_version,
                std::string& error);
+    bool start_recording(const std::filesystem::path& config_path, const std::string& sdk_version,
+                         CaptureMode mode, std::string& error);
+    void stop_recording();
     void stop();
 
     [[nodiscard]] RecorderStatsSnapshot stats() const noexcept;
+    [[nodiscard]] bool recording() const noexcept {
+        return recording_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::filesystem::path& session_directory() const noexcept {
         return session_directory_;
     }
@@ -86,7 +93,7 @@ private:
     };
 
     bool open_outputs(const std::filesystem::path& config_path, const std::string& sdk_version,
-                      std::string& error);
+                      CaptureMode mode, std::string& error);
     void close_outputs();
     void run();
     bool drain_imu();
@@ -96,6 +103,7 @@ private:
     void write_manifest(const std::filesystem::path& config_path,
                         const std::string& sdk_version, bool final);
     void fail(const std::string& message);
+    [[nodiscard]] RecorderStatsSnapshot stats_unlocked() const noexcept;
 
     CapturePipeline& pipeline_;
     RecorderOptions options_;
@@ -112,6 +120,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> healthy_{true};
     std::thread writer_thread_;
+    mutable std::mutex output_mutex_;
+    std::atomic<bool> recording_{false};
+    CaptureMode recording_mode_ = CaptureMode::Preview;
 
     std::deque<ImuSyncPoint> imu_sync_points_;
     std::optional<PendingFrameSync> pending_frame_sync_;

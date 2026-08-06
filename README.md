@@ -39,13 +39,13 @@ FaysSense SDK callbacks
 
 ### 1. 构建
 
-板端默认 SDK 路径为 `/home/admin/FaysSense_VI_Kit_Release-v3.9.0`。RK3588 内存有限，构建请使用
+板端默认 SDK 路径为 `/home/pi/FaysSense_VI_Kit_Release-v3.9.0`。RK3588 内存有限，构建请使用
 单线程（最多两线程），不要使用 `-j$(nproc)`：
 
 ```bash
-cd /home/admin/FayCapture
+cd /home/pi/FayCapture
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/admin/FaysSense_VI_Kit_Release-v3.9.0
+  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0
 cmake --build build --parallel 1
 ```
 
@@ -57,7 +57,7 @@ cmake --build build --parallel 1
 ./build/fay_capture \
   --config config/fays_vikit_rk3588.yaml \
   --mode preview --duration 0 \
-  --preview-shm /fay_capture_preview --preview-fps 10 \
+  --preview-shm /fay_capture_preview --preview-fps 25 \
   --vio-shm /fay_capture_vio
 ```
 
@@ -85,11 +85,11 @@ RK3588 上推荐使用 `scripts/run_rk3588_pipeline.sh` 启动多进程采集；
 | `ffv1` | 节省空间的无损记录 | FFV1 Matroska 视频、IMU、时间索引 |
 | `mpp` | RK3588 高性能近无损记录 | MPP H.265 Matroska 视频、IMU、时间索引 |
 
-原始记录约为 48.8 MB/s（约 171 GiB/h），因此应优先选择 `preview` 或 `ffv1`。`raw`、`ffv1`
-在剩余空间低于 2 GiB 时会正常停止；阈值可由 `--min-free-gib` 修改。
+原始记录约为 48.8 MB/s（约 171 GiB/h），因此应优先选择 `preview`、`ffv1` 或 `mpp`。`raw`、
+`ffv1` 和 `mpp` 在剩余空间低于 2 GiB 时会正常停止；阈值可由 `--min-free-gib` 修改。
 
 ```bash
-# 录制 60 秒无损 FFV1；要求系统安装 ffmpeg
+# 录制 60 秒 RK3588 MPP H.265 近无损视频
 ./build/fay_capture --config config/fays_vikit_rk3588.yaml \
   --mode mpp --output /home/pi/captures --duration 60 --min-free-gib 4 --mpp-qp 10
 ```
@@ -97,9 +97,16 @@ RK3588 上推荐使用 `scripts/run_rk3588_pipeline.sh` 启动多进程采集；
 推荐的联合启动方式：
 
 ```bash
-FAY_OUTPUT_ROOT=/media/pi/captures FAY_MODE=mpp \
-  FAY_ENABLE_PREVIEW=1 scripts/run_rk3588_pipeline.sh
+# 默认读取 config/pipeline_rk3588.conf：preview + Web + VIO + Hand
+scripts/run_rk3588_pipeline.sh
+
+# 命令行优先，可单独关闭 VIO 或 Hand
+scripts/run_rk3588_pipeline.sh --disable-vio --enable-hand
 ```
+
+RK3588 桌面可双击 `FaySense Capture` 一键启动；安装或更新快捷方式使用
+`scripts/install_desktop_launcher.sh`。Web 页的 `Disable spatial` 会停止 Basalt 和 RKNN Hand，
+再次启用时二者重新初始化，但双目/IMU 采集和预览始终不中断。
 
 会话目录、二进制格式、完整性检查和导出工具见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 
@@ -123,7 +130,7 @@ Sophus 1.24.6、打开 `BASALT_BUILTIN_SOPHUS=ON`。本项目只构建 `basalt_i
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DFAYS_SDK_ROOT=/home/admin/FaysSense_VI_Kit_Release-v3.9.0 \
+  -DFAYS_SDK_ROOT=/home/pi/FaysSense_VI_Kit_Release-v3.9.0 \
   -DFAY_ENABLE_BASALT=ON -DBASALT_ROOT=/home/pi/basalt-rk
 cmake --build build --target fay_vio_basalt --parallel 1
 ```
@@ -145,7 +152,7 @@ taskset -c 6,7 ./build/fay_vio_basalt --shm /fay_capture_vio \
   --trajectory /tmp/fay_basalt_trajectory.csv --vio-status /tmp/fay_basalt_status.json
 ```
 
-`fay_preview` 会显示 XYZ、相对初始点距离、X–Z 俯视轨迹和处理时间。Basalt 的时间是“图像提交至异步
+`fay_preview` 会显示 XYZ、45° corner 轨迹和处理时间。Basalt 的时间是“图像提交至异步
 状态输出”的端到端等待，不能与同步 LK-PnP 的单帧耗时直接比较。
 
 ORB-SLAM3、LK-PnP 的限制和运行方式见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。ORB-SLAM3 及其

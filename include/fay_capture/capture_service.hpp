@@ -17,6 +17,7 @@ struct CaptureOptions {
     std::size_t max_frame_bytes = 8U * 1024U * 1024U;
     std::size_t imu_queue_capacity = 65536U;
     double data_sync_interval_seconds = 0.0;
+    std::string control_socket = "/tmp/fay_capture_control.sock";
     std::string preview_shm_name;
     double preview_fps = 10.0;
     std::string vio_shm_name;
@@ -41,10 +42,13 @@ public:
     CaptureService& operator=(const CaptureService&) = delete;
 
     bool start(std::string& error);
+    bool start_recording(CaptureMode mode, std::string& error);
+    void stop_recording();
     void stop();
 
     [[nodiscard]] bool running() const noexcept { return handle_ != nullptr; }
     [[nodiscard]] bool healthy() const noexcept { return recorder_.stats().healthy; }
+    [[nodiscard]] bool recording() const noexcept { return recorder_.recording(); }
     [[nodiscard]] CaptureStatsSnapshot stats() const noexcept;
     [[nodiscard]] const std::filesystem::path& session_directory() const noexcept {
         return recorder_.session_directory();
@@ -54,6 +58,7 @@ private:
     CaptureOptions options_;
     CapturePipeline pipeline_;
     Recorder recorder_;
+    std::string sdk_version_;
     void* handle_ = nullptr;
 };
 

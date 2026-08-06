@@ -6,9 +6,51 @@ set -euo pipefail
 # be restarted without destroying the SDK session.
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNTIME_DIR="${FAY_RUNTIME_DIR:-/tmp/fay-runtime}"
+PIPELINE_CONFIG="${FAY_PIPELINE_CONFIG:-$ROOT_DIR/config/pipeline_rk3588.conf}"
+
+arguments=("$@")
+for ((argument_index = 0; argument_index < ${#arguments[@]}; ++argument_index)); do
+    if [[ "${arguments[$argument_index]}" == "--pipeline-config" ]]; then
+        if (( argument_index + 1 >= ${#arguments[@]} )); then
+            echo "--pipeline-config requires a path" >&2
+            exit 2
+        fi
+        PIPELINE_CONFIG="${arguments[$((argument_index + 1))]}"
+    fi
+done
+
+config_value() {
+    local key="$1"
+    local fallback="$2"
+    local value=""
+    if [[ -f "$PIPELINE_CONFIG" ]]; then
+        value="$(awk -F= -v wanted="$key" '
+            /^[[:space:]]*(#|$)/ { next }
+            {
+                name=$1
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+                if (name == wanted) {
+                    result=substr($0, index($0, "=") + 1)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", result)
+                    print result
+                }
+            }
+        ' "$PIPELINE_CONFIG" | tail -n 1)"
+    fi
+    printf '%s' "${value:-$fallback}"
+}
+
+normalize_bool() {
+    case "${1,,}" in
+        1|true|on|yes|enabled) printf '1' ;;
+        0|false|off|no|disabled) printf '0' ;;
+        *) echo "invalid boolean value: $1" >&2; return 2 ;;
+    esac
+}
+
 CONFIG="${FAY_CONFIG:-$ROOT_DIR/config/fays_vikit_rk3588.yaml}"
-OUTPUT_ROOT="${FAY_OUTPUT_ROOT:-/home/pi/captures}"
-MODE="${FAY_MODE:-mpp}"
+OUTPUT_ROOT="${FAY_OUTPUT_ROOT:-$(config_value OUTPUT_ROOT /home/pi/captures)}"
+MODE="${FAY_MODE:-$(config_value MODE preview)}"
 DURATION="${FAY_DURATION:-0}"
 MPP_QP="${FAY_MPP_QP:-10}"
 
@@ -17,13 +59,16 @@ MPP_QP="${FAY_MPP_QP:-10}"
 CAPTURE_CPUS="${FAY_CAPTURE_CPUS:-4,5}"
 VIO_CPUS="${FAY_VIO_CPUS:-6,7}"
 HAND_CPUS="${FAY_HAND_CPUS:-0-3}"
+PREVIEW_CPUS="${FAY_PREVIEW_CPUS:-0-3}"
+PREVIEW_NICE="${FAY_PREVIEW_NICE:-10}"
 
 PREVIEW_SHM="${FAY_PREVIEW_SHM:-/fay_capture_preview}"
 VIO_SHM="${FAY_VIO_SHM:-/fay_capture_vio}"
-PREVIEW_FPS="${FAY_PREVIEW_FPS:-10}"
-VIO_ENABLED="${FAY_ENABLE_VIO:-1}"
-HAND_ENABLED="${FAY_ENABLE_HAND:-1}"
-PREVIEW_ENABLED="${FAY_ENABLE_PREVIEW:-0}"
+PREVIEW_FPS="${FAY_PREVIEW_FPS:-25}"
+SPATIAL_ENABLED="$(normalize_bool "${FAY_ENABLE_SPATIAL:-$(config_value SPATIAL_ENABLED 1)}")"
+VIO_ENABLED="$(normalize_bool "${FAY_ENABLE_VIO:-$(config_value VIO_ENABLED 1)}")"
+HAND_ENABLED="$(normalize_bool "${FAY_ENABLE_HAND:-$(config_value HAND_ENABLED 1)}")"
+PREVIEW_ENABLED="$(normalize_bool "${FAY_ENABLE_PREVIEW:-$(config_value PREVIEW_ENABLED 1)}")"
 
 DETECTOR="${FAY_HAND_DETECTOR:-$ROOT_DIR/models/hand_detector.rknn}"
 LANDMARK="${FAY_HAND_LANDMARK:-$ROOT_DIR/models/hand_landmarks.rknn}"
@@ -31,53 +76,184 @@ HAND_CALIB="${FAY_HAND_CALIB:-$ROOT_DIR/config/fays_factory_calib_35000002621600
 VIO_CALIB="${FAY_VIO_CALIB:-$ROOT_DIR/config/fays_basalt_calib.json}"
 VIO_CONFIG="${FAY_VIO_CONFIG:-$ROOT_DIR/config/basalt_realtime.json}"
 PREVIEW_PORT="${FAY_PREVIEW_PORT:-8001}"
+CONTROL_SOCKET="${FAY_CONTROL_SOCKET:-/tmp/fay_capture_control.sock}"
+ALGORITHM_SOCKET="${FAY_ALGORITHM_CONTROL_SOCKET:-/tmp/fay_algorithm_control.sock}"
+
+show_usage() {
+    cat <<EOF
+Usage: $0 [options]
+  --pipeline-config PATH  Pipeline configuration file
+  --spatial BOOL          Initial aggregate VIO + Hand switch
+  --vio BOOL              Allow Basalt VIO when spatial is enabled
+  --hand BOOL             Allow RKNN Hand when spatial is enabled
+  --preview BOOL          Enable the HTTP preview service
+  --mode MODE             preview, mpp, raw, or ffv1
+  --output PATH           Recording root
+  --enable-spatial / --disable-spatial
+  --enable-vio / --disable-vio
+  --enable-hand / --disable-hand
+EOF
+}
+
+while (( $# > 0 )); do
+    case "$1" in
+        --pipeline-config) shift 2 ;;
+        --spatial) SPATIAL_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
+        --vio) VIO_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
+        --hand) HAND_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
+        --preview) PREVIEW_ENABLED="$(normalize_bool "$2")"; shift 2 ;;
+        --mode) MODE="$2"; shift 2 ;;
+        --output) OUTPUT_ROOT="$2"; shift 2 ;;
+        --enable-spatial) SPATIAL_ENABLED=1; shift ;;
+        --disable-spatial) SPATIAL_ENABLED=0; shift ;;
+        --enable-vio) VIO_ENABLED=1; shift ;;
+        --disable-vio) VIO_ENABLED=0; shift ;;
+        --enable-hand) HAND_ENABLED=1; shift ;;
+        --disable-hand) HAND_ENABLED=0; shift ;;
+        -h|--help) show_usage; exit 0 ;;
+        *) echo "unknown launcher argument: $1" >&2; show_usage >&2; exit 2 ;;
+    esac
+done
 
 mkdir -p "$RUNTIME_DIR"
+exec 9>"$RUNTIME_DIR/pipeline.lock"
+if ! flock -n 9; then
+    echo "FayCapture is already running; refusing a duplicate launch." >&2
+    exit 0
+fi
+PID_FILE="$RUNTIME_DIR/pipeline.pid"
+printf '%s\n' "$$" >"$PID_FILE"
 CAPTURE_LOG="$RUNTIME_DIR/capture.log"
 VIO_LOG="$RUNTIME_DIR/vio.log"
 HAND_LOG="$RUNTIME_DIR/hand.log"
 PREVIEW_LOG="$RUNTIME_DIR/preview.log"
+SUPERVISOR_LOG="$RUNTIME_DIR/algorithm-supervisor.log"
 VIO_OUTPUT="$RUNTIME_DIR/vio.csv"
 HAND_OUTPUT="$RUNTIME_DIR/hands.jsonl"
 VIO_STATUS="$RUNTIME_DIR/vio-status.json"
 HAND_STATUS="$RUNTIME_DIR/hand-status.json"
+SPATIAL_STATUS="$RUNTIME_DIR/spatial-status.json"
+
+# A launcher run is one acquisition timeline. Dynamic algorithm restarts append
+# to these files, but stale data from an older capture must never leak in.
+rm -f "$VIO_OUTPUT" "$HAND_OUTPUT" "$VIO_STATUS" "$HAND_STATUS" "$SPATIAL_STATUS"
+rm -f "$CONTROL_SOCKET" "$ALGORITHM_SOCKET"
 
 capture_pid=""
-vio_pid=""
-hand_pid=""
 preview_pid=""
+supervisor_pid=""
 session_dir=""
+capture_rc=""
+preview_rc=""
+supervisor_rc=""
+cleanup_done=0
+algorithm_failure=0
+
+child_alive() {
+    local pid="$1"
+    [[ -n "$pid" ]] || return 1
+    [[ -r "/proc/$pid/stat" ]] || return 1
+    local state
+    state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
+    [[ "$state" != "Z" ]]
+}
+
+reap_child() {
+    local name="$1"
+    local pid="$2"
+    local variable="$3"
+    local mark_failure="${4:-1}"
+    local rc
+    wait "$pid" 2>/dev/null || rc=$?
+    rc="${rc:-0}"
+    printf '%s pid=%s exited rc=%s\n' "$name" "$pid" "$rc" >&2
+    printf -v "$variable" '%s' "$rc"
+    if [[ "$mark_failure" == "1" && "$rc" != "0" ]]; then algorithm_failure=1; fi
+}
+
+wait_child_with_timeout() {
+    local name="$1"
+    local pid="$2"
+    local timeout_seconds="$3"
+    local deadline=$((SECONDS + timeout_seconds))
+    local forced=0
+    if ! child_alive "$pid"; then
+        reap_child "$name" "$pid" "${name}_rc" 0
+        return
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    while child_alive "$pid" && (( SECONDS < deadline )); do
+        sleep 0.1
+    done
+    if child_alive "$pid"; then
+        forced=1
+        printf '%s pid=%s did not exit within %ss; sending SIGKILL\n' \
+            "$name" "$pid" "$timeout_seconds" >&2
+        kill -KILL "$pid" 2>/dev/null || true
+        while child_alive "$pid"; do sleep 0.05; done
+    fi
+    reap_child "$name" "$pid" "${name}_rc" "$forced"
+}
+
+copy_if_present() {
+    local source="$1"
+    local destination="$2"
+    if [[ -s "$source" ]]; then
+        cp "$source" "$destination"
+    fi
+}
 
 stop_children() {
+    if (( cleanup_done )); then return; fi
+    cleanup_done=1
     set +e
-    for pid in "$preview_pid" "$hand_pid" "$vio_pid" "$capture_pid"; do
-        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-            kill -TERM "$pid" 2>/dev/null
-        fi
-    done
-    for pid in "$preview_pid" "$hand_pid" "$vio_pid" "$capture_pid"; do
-        if [[ -n "$pid" ]]; then wait "$pid" 2>/dev/null || true; fi
-    done
+    # Capture owns the SDK and storage.  It should already have stopped when
+    # this trap runs; give it a bounded fallback for Ctrl+C or launcher errors.
+    if child_alive "$capture_pid"; then
+        wait_child_with_timeout capture "$capture_pid" 8
+    elif [[ -n "$capture_pid" && -z "$capture_rc" ]]; then
+        reap_child capture "$capture_pid" capture_rc
+    fi
+    if [[ -n "$capture_rc" && "$capture_rc" != "0" ]]; then algorithm_failure=1; fi
+    if [[ -n "$preview_pid" ]]; then wait_child_with_timeout preview "$preview_pid" 3; fi
+    if [[ -n "$supervisor_pid" ]]; then
+        wait_child_with_timeout supervisor "$supervisor_pid" 6
+    fi
     if [[ -n "$session_dir" ]] && [[ -d "$session_dir" ]]; then
-        [[ -s "$VIO_OUTPUT" ]] && cp "$VIO_OUTPUT" "$session_dir/vio.csv"
-        [[ -s "$HAND_OUTPUT" ]] && cp "$HAND_OUTPUT" "$session_dir/hands.jsonl"
+        copy_if_present "$VIO_OUTPUT" "$session_dir/vio.csv"
+        copy_if_present "$HAND_OUTPUT" "$session_dir/hands.jsonl"
+        copy_if_present "$VIO_STATUS" "$session_dir/vio_status.json"
+        copy_if_present "$HAND_STATUS" "$session_dir/hand_status.json"
+        copy_if_present "$SPATIAL_STATUS" "$session_dir/spatial_status.json"
         {
             printf '{\n'
+            printf '  "completion": "%s",\n' "$([[ "$algorithm_failure" == "0" ]] && echo complete || echo partial)"
+            printf '  "capture_exit_code": %s,\n' "${capture_rc:-null}"
             printf '  "capture_cpus": "%s",\n' "$CAPTURE_CPUS"
             printf '  "vio_cpus": "%s",\n' "$VIO_CPUS"
             printf '  "hand_cpus": "%s",\n' "$HAND_CPUS"
-            printf '  "vio_status": "%s",\n' "$VIO_STATUS"
-            printf '  "hand_status": "%s"\n' "$HAND_STATUS"
+            printf '  "preview_cpus": "%s",\n' "$PREVIEW_CPUS"
+            printf '  "preview_nice": %s,\n' "$PREVIEW_NICE"
+            printf '  "spatial_enabled_at_start": %s,\n' "$([[ "$SPATIAL_ENABLED" == "1" ]] && echo true || echo false)"
+            printf '  "vio_configured": %s,\n' "$([[ "$VIO_ENABLED" == "1" ]] && echo true || echo false)"
+            printf '  "hand_configured": %s,\n' "$([[ "$HAND_ENABLED" == "1" ]] && echo true || echo false)"
+            printf '  "algorithm_supervisor_exit_code": %s,\n' "${supervisor_rc:-null}"
+            printf '  "preview_exit_code": %s\n' "${preview_rc:-null}"
             printf '}\n'
         } >"$session_dir/algorithm_runtime.json"
     fi
+    if [[ -f "$PID_FILE" ]] && [[ "$(cat "$PID_FILE" 2>/dev/null)" == "$$" ]]; then
+        rm -f "$PID_FILE"
+    fi
 }
-trap stop_children EXIT INT TERM
+trap stop_children EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 capture_args=(
     --config "$CONFIG" --mode "$MODE" --output "$OUTPUT_ROOT"
     --mpp-qp "$MPP_QP" --preview-shm "$PREVIEW_SHM" --preview-fps "$PREVIEW_FPS"
-    --vio-shm "$VIO_SHM" --duration "$DURATION"
+    --vio-shm "$VIO_SHM" --duration "$DURATION" --control-socket "$CONTROL_SOCKET"
 )
 taskset -c "$CAPTURE_CPUS" stdbuf -oL -eL "$ROOT_DIR/build/fay_capture" \
     "${capture_args[@]}" >"$CAPTURE_LOG" 2>&1 &
@@ -85,39 +261,75 @@ capture_pid=$!
 
 for _ in $(seq 1 100); do
     if [[ -f "$CAPTURE_LOG" ]]; then
-        session_dir="$(sed -n 's/^Recording to: "\(.*\)"$/\1/p' "$CAPTURE_LOG" | tail -1)"
-        [[ -n "$session_dir" ]] && break
+        if [[ "$MODE" == "preview" ]]; then
+            if grep -q '^Preview-only:' "$CAPTURE_LOG"; then break; fi
+        else
+            session_dir="$(sed -n 's/^Recording to: "\(.*\)"$/\1/p' "$CAPTURE_LOG" | tail -1)"
+            [[ -n "$session_dir" ]] && break
+        fi
     fi
     if ! kill -0 "$capture_pid" 2>/dev/null; then
-        echo "fay_capture exited before publishing its session path" >&2
+        echo "fay_capture exited before publishing its startup state" >&2
         tail -50 "$CAPTURE_LOG" >&2 || true
         exit 1
     fi
     sleep 0.1
 done
 
-if [[ "$VIO_ENABLED" == "1" ]]; then
-    taskset -c "$VIO_CPUS" stdbuf -oL -eL "$ROOT_DIR/build/fay_vio_basalt" \
-        --shm "$VIO_SHM" --calib "$VIO_CALIB" --config "$VIO_CONFIG" \
-        --trajectory "$VIO_OUTPUT" --status "$VIO_STATUS" >"$VIO_LOG" 2>&1 &
-    vio_pid=$!
-fi
-
-if [[ "$HAND_ENABLED" == "1" ]]; then
-    taskset -c "$HAND_CPUS" stdbuf -oL -eL "$ROOT_DIR/build/fay_hand_tracker" \
-        --shm "$PREVIEW_SHM" --detector "$DETECTOR" --landmark "$LANDMARK" \
-        --calib "$HAND_CALIB" --output "$HAND_OUTPUT" --status "$HAND_STATUS" \
-        --max-fps "${FAY_HAND_FPS:-12}" >"$HAND_LOG" 2>&1 &
-    hand_pid=$!
-fi
+stdbuf -oL -eL "$ROOT_DIR/build/fay_algorithm_supervisor" \
+    --socket "$ALGORITHM_SOCKET" --status "$SPATIAL_STATUS" \
+    --enabled "$SPATIAL_ENABLED" --vio-enabled "$VIO_ENABLED" \
+    --hand-enabled "$HAND_ENABLED" --vio-cpus "$VIO_CPUS" --hand-cpus "$HAND_CPUS" \
+    --vio-executable "$ROOT_DIR/build/fay_vio_basalt" \
+    --hand-executable "$ROOT_DIR/build/fay_hand_tracker" \
+    --vio-shm "$VIO_SHM" --preview-shm "$PREVIEW_SHM" \
+    --vio-calib "$VIO_CALIB" --vio-config "$VIO_CONFIG" \
+    --trajectory "$VIO_OUTPUT" --vio-status "$VIO_STATUS" \
+    --detector "$DETECTOR" --landmark "$LANDMARK" --hand-calib "$HAND_CALIB" \
+    --hands "$HAND_OUTPUT" --hand-status "$HAND_STATUS" \
+    --vio-log "$VIO_LOG" --hand-log "$HAND_LOG" \
+    --hand-fps "${FAY_HAND_FPS:-20}" \
+    --detector-interval "${FAY_HAND_DETECTOR_INTERVAL:-5}" \
+    >"$SUPERVISOR_LOG" 2>&1 &
+supervisor_pid=$!
 
 if [[ "$PREVIEW_ENABLED" == "1" ]]; then
-    "$ROOT_DIR/build/fay_preview" --shm "$PREVIEW_SHM" --port "$PREVIEW_PORT" \
-        --trajectory "$VIO_OUTPUT" --vio-status "$VIO_STATUS" >"$PREVIEW_LOG" 2>&1 &
+    taskset -c "$PREVIEW_CPUS" nice -n "$PREVIEW_NICE" \
+        "$ROOT_DIR/build/fay_preview" --shm "$PREVIEW_SHM" --port "$PREVIEW_PORT" \
+        --trajectory "$VIO_OUTPUT" --vio-status "$VIO_STATUS" --imu-shm "$VIO_SHM" \
+        --hands "$HAND_OUTPUT" --hand-status "$HAND_STATUS" \
+        --control-socket "$CONTROL_SOCKET" --algorithm-socket "$ALGORITHM_SOCKET" \
+        >"$PREVIEW_LOG" 2>&1 &
     preview_pid=$!
 fi
 
-echo "Fay pipeline started: capture=$capture_pid vio=$vio_pid hand=$hand_pid preview=$preview_pid"
+echo "Fay pipeline started: capture=$capture_pid algorithms=$supervisor_pid preview=$preview_pid"
+echo "Spatial initial=$SPATIAL_ENABLED vio=$VIO_ENABLED hand=$HAND_ENABLED"
 echo "Capture log: $CAPTURE_LOG"
 if [[ -n "$session_dir" ]]; then echo "Session: $session_dir"; fi
-wait "$capture_pid"
+
+# Keep the capture process authoritative.  Consumers are observed while it is
+# running, but an algorithm crash must never stall or terminate recording.
+while child_alive "$capture_pid"; do
+    if [[ -z "$session_dir" ]] && [[ -f "$CAPTURE_LOG" ]]; then
+        session_dir="$(sed -n 's/^Recording to: "\(.*\)"$/\1/p' "$CAPTURE_LOG" | tail -1)"
+    fi
+    if [[ -n "$supervisor_pid" ]] && ! child_alive "$supervisor_pid"; then
+        reap_child supervisor "$supervisor_pid" supervisor_rc
+        supervisor_pid=""
+    fi
+    if [[ -n "$preview_pid" ]] && ! child_alive "$preview_pid"; then
+        reap_child preview "$preview_pid" preview_rc
+        preview_pid=""
+    fi
+    sleep 0.25
+done
+reap_child capture "$capture_pid" capture_rc
+
+if [[ "${capture_rc:-1}" != "0" ]]; then
+    exit "${capture_rc:-1}"
+fi
+if (( algorithm_failure )); then
+    exit 2
+fi
+exit 0

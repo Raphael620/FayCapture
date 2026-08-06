@@ -103,10 +103,6 @@ bool Recorder::start(const std::filesystem::path& config_path, const std::string
     config_path_ = config_path;
     sdk_version_ = sdk_version;
     healthy_.store(true, std::memory_order_release);
-    if (options_.mode != CaptureMode::Preview && !open_outputs(config_path, sdk_version, error)) {
-        close_outputs();
-        return false;
-    }
     if (!options_.preview_shm_name.empty()) {
         preview_publisher_ = std::make_unique<PreviewPublisher>(
             options_.preview_shm_name, options_.preview_max_frame_bytes);
@@ -129,29 +125,79 @@ bool Recorder::start(const std::filesystem::path& config_path, const std::string
             return false;
         }
     }
-    if (options_.mode == CaptureMode::Ffv1) {
-        ffv1_encoder_ = std::make_unique<Ffv1Encoder>(Ffv1EncoderOptions{
-            session_directory_ / "stereo_ffv1.mkv", session_directory_ / "video_frames.csv",
-            25.0, 16U, options_.preview_max_frame_bytes});
-        if (!ffv1_encoder_->start(error)) {
-            ffv1_encoder_.reset();
-            close_outputs();
-            return false;
-        }
-    }
-    if (options_.mode == CaptureMode::Mpp) {
-        mpp_encoder_ = std::make_unique<MppEncoder>(MppEncoderOptions{
-            session_directory_ / "stereo_h265.mkv", session_directory_ / "video_frames.csv",
-            25.0, 16U, options_.preview_max_frame_bytes, options_.mpp_fixed_qp});
-        if (!mpp_encoder_->start(error)) {
-            mpp_encoder_.reset();
-            close_outputs();
-            return false;
-        }
-    }
     running_.store(true, std::memory_order_release);
     writer_thread_ = std::thread(&Recorder::run, this);
+    if (options_.mode != CaptureMode::Preview &&
+        !start_recording(config_path, sdk_version, options_.mode, error)) {
+        stop();
+        return false;
+    }
     return true;
+}
+
+bool Recorder::start_recording(const std::filesystem::path& config_path,
+                               const std::string& sdk_version, CaptureMode mode,
+                               std::string& error) {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    if (!running_.load(std::memory_order_acquire)) {
+        error = "recorder is not running";
+        return false;
+    }
+    if (recording_.load(std::memory_order_acquire)) {
+        error = "recorder is already recording";
+        return false;
+    }
+    if (mode == CaptureMode::Preview) {
+        error = "recording mode must be raw, ffv1, or mpp";
+        return false;
+    }
+    config_path_ = config_path;
+    sdk_version_ = sdk_version;
+    recording_mode_ = mode;
+    ffv1_encoder_.reset();
+    mpp_encoder_.reset();
+    imu_sync_points_.clear();
+    pending_frame_sync_.reset();
+    previous_frame_timestamp_ns_ = 0U;
+    last_image_timestamp_ns_ = 0U;
+    last_imu_timestamp_ns_ = 0U;
+    nominal_image_interval_ns_ = 0U;
+    previous_sdk_sequence_ = 0;
+    has_previous_sdk_sequence_ = false;
+    last_preview_publish_ns_ = 0U;
+    images_written_.store(0U, std::memory_order_relaxed);
+    image_bytes_written_.store(0U, std::memory_order_relaxed);
+    imu_written_.store(0U, std::memory_order_relaxed);
+    image_timestamp_regressions_.store(0U, std::memory_order_relaxed);
+    imu_timestamp_regressions_.store(0U, std::memory_order_relaxed);
+    image_sdk_sequence_gaps_.store(0U, std::memory_order_relaxed);
+    image_timestamp_gap_events_.store(0U, std::memory_order_relaxed);
+    estimated_sensor_frames_missing_.store(0U, std::memory_order_relaxed);
+    if (!open_outputs(config_path, sdk_version, mode, error)) {
+        close_outputs();
+        return false;
+    }
+    recording_.store(true, std::memory_order_release);
+    return true;
+}
+
+void Recorder::stop_recording() {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    if (!recording_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    finalize_pending_sync();
+    (void)sync_data_files();
+    if (ffv1_encoder_ != nullptr) {
+        ffv1_encoder_->stop();
+    }
+    if (mpp_encoder_ != nullptr) {
+        mpp_encoder_->stop();
+    }
+    write_manifest(config_path_, sdk_version_, true);
+    close_outputs();
+    ffv1_encoder_.reset();
+    mpp_encoder_.reset();
 }
 
 void Recorder::stop() {
@@ -162,26 +208,14 @@ void Recorder::stop() {
     if (writer_thread_.joinable()) {
         writer_thread_.join();
     }
-    if (options_.mode != CaptureMode::Preview) {
-        finalize_pending_sync();
-        (void)sync_data_files();
-    }
-    if (ffv1_encoder_ != nullptr) {
-        ffv1_encoder_->stop();
-    }
-    if (mpp_encoder_ != nullptr) {
-        mpp_encoder_->stop();
-    }
-    if (options_.mode != CaptureMode::Preview) {
-        write_manifest(config_path_, sdk_version_, true);
-    }
-    close_outputs();
+    stop_recording();
     preview_publisher_.reset();
     vio_input_publisher_.reset();
 }
 
 bool Recorder::open_outputs(const std::filesystem::path& config_path,
-                            const std::string& sdk_version, std::string& error) {
+                            const std::string& sdk_version, CaptureMode mode,
+                            std::string& error) {
     std::error_code ec;
     std::filesystem::create_directories(options_.output_root, ec);
     if (ec) {
@@ -198,20 +232,20 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
 
     imu_fd_ = ::open((session_directory_ / "imu.bin").c_str(),
                      O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-    if (options_.mode == CaptureMode::Raw) {
+    if (mode == CaptureMode::Raw) {
         stereo_fd_ = ::open((session_directory_ / "stereo.bin").c_str(),
                             O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
     }
-    if ((options_.mode == CaptureMode::Raw && stereo_fd_ < 0) || imu_fd_ < 0) {
+    if ((mode == CaptureMode::Raw && stereo_fd_ < 0) || imu_fd_ < 0) {
         error = "cannot open binary output files: " + std::string(std::strerror(errno));
         return false;
     }
 
-    if (options_.mode == CaptureMode::Raw) {
+    if (mode == CaptureMode::Raw) {
         frames_csv_.open(session_directory_ / "frames.csv", std::ios::out | std::ios::trunc);
     }
     sync_csv_.open(session_directory_ / "sync.csv", std::ios::out | std::ios::trunc);
-    if ((options_.mode == CaptureMode::Raw && !frames_csv_.is_open()) || !sync_csv_.is_open()) {
+    if ((mode == CaptureMode::Raw && !frames_csv_.is_open()) || !sync_csv_.is_open()) {
         error = "cannot open CSV index files";
         return false;
     }
@@ -241,6 +275,25 @@ bool Recorder::open_outputs(const std::filesystem::path& config_path,
         return false;
     }
     stereo_offset_ = stereo_fd_ >= 0 ? sizeof(StreamFileHeader) : 0U;
+
+    if (mode == CaptureMode::Ffv1) {
+        ffv1_encoder_ = std::make_unique<Ffv1Encoder>(Ffv1EncoderOptions{
+            session_directory_ / "stereo_ffv1.mkv", session_directory_ / "video_frames.csv",
+            25.0, 16U, options_.preview_max_frame_bytes});
+        if (!ffv1_encoder_->start(error)) {
+            ffv1_encoder_.reset();
+            return false;
+        }
+    }
+    if (mode == CaptureMode::Mpp) {
+        mpp_encoder_ = std::make_unique<MppEncoder>(MppEncoderOptions{
+            session_directory_ / "stereo_h265.mkv", session_directory_ / "video_frames.csv",
+            25.0, 16U, options_.preview_max_frame_bytes, options_.mpp_fixed_qp});
+        if (!mpp_encoder_->start(error)) {
+            mpp_encoder_.reset();
+            return false;
+        }
+    }
 
     const auto config_copy = session_directory_ / "capture_config.yaml";
     std::filesystem::copy_file(config_path, config_copy,
@@ -293,7 +346,8 @@ void Recorder::run() {
             (void)drain_imu();
         }
 
-        if (options_.mode != CaptureMode::Preview && options_.data_sync_interval_seconds > 0.0) {
+        if (recording_.load(std::memory_order_acquire) &&
+            options_.data_sync_interval_seconds > 0.0) {
             const std::uint64_t now = monotonic_now_ns();
             const auto interval_ns = static_cast<std::uint64_t>(
                 options_.data_sync_interval_seconds * 1'000'000'000.0);
@@ -314,6 +368,7 @@ void Recorder::run() {
 }
 
 bool Recorder::drain_imu() {
+    std::lock_guard<std::mutex> lock(output_mutex_);
     std::array<ImuRecord, 512U> records{};
     std::size_t count = 0;
     bool popped = false;
@@ -327,7 +382,7 @@ bool Recorder::drain_imu() {
             imu_timestamp_regressions_.fetch_add(1U, std::memory_order_relaxed);
         }
         last_imu_timestamp_ns_ = sample.sensor_timestamp_ns;
-        if (options_.mode != CaptureMode::Preview) {
+        if (recording_.load(std::memory_order_acquire)) {
             ImuRecord& record = records[count];
             record.magic = kImuRecordMagic;
             record.version = static_cast<std::uint16_t>(kFormatVersion);
@@ -344,7 +399,7 @@ bool Recorder::drain_imu() {
         }
         ++count;
     }
-    if (options_.mode == CaptureMode::Preview) {
+    if (!recording_.load(std::memory_order_acquire)) {
         imu_written_.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
         return popped;
     }
@@ -361,6 +416,7 @@ bool Recorder::drain_imu() {
 
 bool Recorder::write_frame(std::uint32_t slot_index) {
     (void)drain_imu();
+    std::lock_guard<std::mutex> lock(output_mutex_);
     finalize_pending_sync();
 
     FrameSlot& slot = pipeline_.frame(slot_index);
@@ -397,8 +453,9 @@ bool Recorder::write_frame(std::uint32_t slot_index) {
     previous_sdk_sequence_ = meta.sdk_sequence;
     has_previous_sdk_sequence_ = true;
 
-    bool recorded_frame = options_.mode == CaptureMode::Preview;
-    if (options_.mode == CaptureMode::Raw) {
+    const bool recording = recording_.load(std::memory_order_acquire);
+    bool recorded_frame = false;
+    if (recording && recording_mode_ == CaptureMode::Raw) {
         ImageRecordHeader header{};
         header.magic = kStereoRecordMagic;
         header.version = static_cast<std::uint16_t>(kFormatVersion);
@@ -433,9 +490,9 @@ bool Recorder::write_frame(std::uint32_t slot_index) {
         }
         image_bytes_written_.fetch_add(meta.data_bytes, std::memory_order_relaxed);
         recorded_frame = true;
-    } else if (options_.mode == CaptureMode::Ffv1) {
+    } else if (recording && recording_mode_ == CaptureMode::Ffv1) {
         recorded_frame = ffv1_encoder_ != nullptr && ffv1_encoder_->try_enqueue(slot);
-    } else if (options_.mode == CaptureMode::Mpp) {
+    } else if (recording && recording_mode_ == CaptureMode::Mpp) {
         recorded_frame = mpp_encoder_ != nullptr && mpp_encoder_->try_enqueue(slot);
     }
     if (recorded_frame) {
@@ -452,7 +509,7 @@ bool Recorder::write_frame(std::uint32_t slot_index) {
         }
     }
 
-    if (options_.mode != CaptureMode::Preview && recorded_frame) {
+    if (recording && recorded_frame) {
         pending_frame_sync_ = PendingFrameSync{meta.stream_sequence, meta.sdk_sequence,
                                                meta.sensor_timestamp_ns,
                                                previous_frame_timestamp_ns_};
@@ -524,7 +581,7 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         return;
     }
     const auto pipeline_stats = pipeline_.stats();
-    const auto recorder_stats = stats();
+    const auto recorder_stats = stats_unlocked();
     std::ofstream out(session_directory_ / "session.json", std::ios::out | std::ios::trunc);
     if (!out.is_open()) {
         return;
@@ -533,7 +590,7 @@ void Recorder::write_manifest(const std::filesystem::path& config_path,
         << "  \"format_version\": " << kFormatVersion << ",\n"
         << "  \"state\": \"" << (final ? "complete" : "recording") << "\",\n"
         << "  \"sdk_version\": \"" << json_escape(sdk_version) << "\",\n"
-        << "  \"capture_mode\": \"" << capture_mode_name(options_.mode) << "\",\n"
+        << "  \"capture_mode\": \"" << capture_mode_name(recording_mode_) << "\",\n"
         << "  \"source_config\": \"" << json_escape(config_path.string()) << "\",\n"
         << "  \"images_received\": " << pipeline_stats.images_received << ",\n"
         << "  \"images_written\": " << recorder_stats.images_written << ",\n"
@@ -568,7 +625,7 @@ void Recorder::fail(const std::string& message) {
     std::cerr << "Recorder error: " << message << " (" << std::strerror(errno) << ")\n";
 }
 
-RecorderStatsSnapshot Recorder::stats() const noexcept {
+RecorderStatsSnapshot Recorder::stats_unlocked() const noexcept {
     const bool ffv1_healthy = ffv1_encoder_ == nullptr || ffv1_encoder_->stats().healthy;
     const bool mpp_healthy = mpp_encoder_ == nullptr || mpp_encoder_->stats().healthy;
     const std::uint64_t encoded =
@@ -589,6 +646,11 @@ RecorderStatsSnapshot Recorder::stats() const noexcept {
         encoded,
         dropped,
         healthy_.load(std::memory_order_relaxed) && ffv1_healthy && mpp_healthy};
+}
+
+RecorderStatsSnapshot Recorder::stats() const noexcept {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    return stats_unlocked();
 }
 
 }  // namespace fay_capture

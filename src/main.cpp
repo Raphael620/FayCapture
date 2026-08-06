@@ -5,11 +5,13 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include "fay_capture/capture_service.hpp"
+#include "fay_capture/control_server.hpp"
 
 namespace {
 
@@ -63,6 +65,7 @@ void print_usage(const char* executable) {
         << "  --max-frame-mib MIB       Capacity of each slot (default: 8)\n"
         << "  --imu-queue COUNT         IMU ring capacity (default: 65536)\n"
         << "  --preview-shm NAME        Publish latest frame to POSIX shared memory\n"
+        << "  --control-socket PATH     Local control socket (default: /tmp/fay_capture_control.sock)\n"
         << "  --preview-fps FPS         Shared-memory publishing cap (default: 10)\n"
         << "  --vio-shm NAME            Publish 640x400-per-eye frames and IMU for VIO\n"
         << "  --vio-frame-slots COUNT   VIO image ring size (default: 12)\n"
@@ -92,6 +95,8 @@ CliOptions parse_cli(int argc, char** argv) {
             options.capture.output_root = require_value();
         } else if (argument == "--mode") {
             options.capture.mode = parse_mode(require_value());
+        } else if (argument == "--control-socket") {
+            options.capture.control_socket = require_value();
         } else if (argument == "--duration") {
             options.duration_seconds = std::stod(require_value());
         } else if (argument == "--frame-pool") {
@@ -138,6 +143,73 @@ CliOptions parse_cli(int argc, char** argv) {
     return options;
 }
 
+std::string json_escape(const std::string& input) {
+    std::ostringstream out;
+    for (const char value : input) {
+        if (value == '\\') out << "\\\\";
+        else if (value == '"') out << "\\\"";
+        else if (value == '\n') out << "\\n";
+        else if (value == '\r') out << "\\r";
+        else out << value;
+    }
+    return out.str();
+}
+
+std::string control_status(const fay_capture::CaptureService& service) {
+    const auto snapshot = service.stats();
+    const auto& pipeline = snapshot.pipeline;
+    const auto& recorder = snapshot.recorder;
+    std::ostringstream out;
+    out << "{\"ok\":true,\"running\":" << (service.running() ? "true" : "false")
+        << ",\"recording\":" << (service.recording() ? "true" : "false")
+        << ",\"healthy\":" << (service.healthy() ? "true" : "false")
+        << ",\"session\":\"" << json_escape(service.session_directory().string()) << "\""
+        << ",\"images_received\":" << pipeline.images_received
+        << ",\"images_written\":" << recorder.images_written
+        << ",\"imu_received\":" << pipeline.imu_received
+        << ",\"imu_written\":" << recorder.imu_written
+        << ",\"image_drops\":" << pipeline.images_dropped_no_slot +
+               pipeline.images_dropped_invalid + pipeline.images_dropped_oversize
+        << ",\"imu_drops\":" << pipeline.imu_dropped_queue_full
+        << ",\"timestamp_regressions\":{\"image\":" << recorder.image_timestamp_regressions
+        << ",\"imu\":" << recorder.imu_timestamp_regressions << "}"
+        << ",\"video_frames_encoded\":" << recorder.video_frames_encoded
+        << ",\"video_frames_dropped\":" << recorder.video_frames_dropped << "}\n";
+    return out.str();
+}
+
+std::string control_command(const std::string& request, fay_capture::CaptureService& service) {
+    std::istringstream input(request);
+    std::string command;
+    input >> command;
+    try {
+        if (command == "status") {
+            return control_status(service);
+        }
+        if (command == "start_recording") {
+            std::string mode_name;
+            input >> mode_name;
+            if (mode_name.empty()) mode_name = "mpp";
+            std::string error;
+            if (!service.start_recording(parse_mode(mode_name), error)) {
+                return "{\"ok\":false,\"error\":\"" + json_escape(error) + "\"}\n";
+            }
+            return control_status(service);
+        }
+        if (command == "stop_recording") {
+            service.stop_recording();
+            return control_status(service);
+        }
+        if (command == "shutdown") {
+            g_stop_requested.store(true, std::memory_order_relaxed);
+            return "{\"ok\":true,\"shutdown\":true}\n";
+        }
+        return "{\"ok\":false,\"error\":\"unknown command\"}\n";
+    } catch (const std::exception& exception) {
+        return "{\"ok\":false,\"error\":\"" + json_escape(exception.what()) + "\"}\n";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -152,12 +224,21 @@ int main(int argc, char** argv) {
             std::cerr << "Failed to start capture: " << error << '\n';
             return EXIT_FAILURE;
         }
+        fay_capture::ControlServer control(options.capture.control_socket);
+        if (!control.open(error)) {
+            std::cerr << "Failed to open control socket: " << error << '\n';
+            service.stop();
+            return EXIT_FAILURE;
+        }
 
         std::cout << "Mode: " << mode_name(options.capture.mode) << '\n';
         if (options.capture.mode == fay_capture::CaptureMode::Preview) {
             std::cout << "Preview-only: no image, IMU, or index files will be written.\n";
         } else {
             std::cout << "Recording to: " << service.session_directory() << '\n';
+        }
+        if (!options.capture.control_socket.empty()) {
+            std::cout << "Control socket: " << options.capture.control_socket << '\n';
         }
         std::cout << "Press Ctrl+C to stop cleanly.\n";
         const auto started = std::chrono::steady_clock::now();
@@ -167,6 +248,9 @@ int main(int argc, char** argv) {
         std::uint64_t previous_imu = 0;
 
         while (!g_stop_requested.load(std::memory_order_relaxed) && service.healthy()) {
+            control.poll([&service](const std::string& request) {
+                return control_command(request, service);
+            });
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             const auto now = std::chrono::steady_clock::now();
             const double elapsed = std::chrono::duration<double>(now - started).count();
