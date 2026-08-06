@@ -56,6 +56,7 @@ struct Options {
     std::filesystem::path hands_path;
     std::filesystem::path hand_status_path;
     std::filesystem::path calibration_path;
+    bool rectify_preview = false;
     std::string control_socket = "/tmp/fay_capture_control.sock";
     std::string algorithm_control_socket = "/tmp/fay_algorithm_control.sock";
 };
@@ -84,7 +85,8 @@ void usage(const char* executable) {
               << "  --imu-shm NAME   IMU shared memory (default: /fay_capture_vio)\n"
               << "  --hands P        Live Hand JSONL/status file (optional)\n"
               << "  --hand-status P  Hand status JSON (optional)\n"
-              << "  --calib P        Factory stereo calibration for rectified preview (optional)\n"
+              << "  --calib P        Factory calibration for sensor frames/metadata (optional)\n"
+              << "  --rectify-preview  Rectify the browser stream (default: source fisheye)\n"
               << "  --control-socket P  Capture control socket (optional)\n"
               << "  --algorithm-socket P  VIO/Hand supervisor socket (optional)\n";
 }
@@ -121,6 +123,8 @@ Options parse_options(int argc, char** argv) {
             options.hand_status_path = next();
         } else if (argument == "--calib") {
             options.calibration_path = next();
+        } else if (argument == "--rectify-preview") {
+            options.rectify_preview = true;
         } else if (argument == "--control-socket") {
             options.control_socket = next();
         } else if (argument == "--algorithm-socket") {
@@ -398,6 +402,16 @@ std::string control_request(const std::string& socket_path, const std::string& c
     return response.empty() ? "{\"ok\":false,\"error\":\"empty control response\"}" : response;
 }
 
+std::string json_string_field(const std::string& json, const std::string& name) {
+    const std::string marker = "\"" + name + "\":\"";
+    const std::size_t start = json.find(marker);
+    if (start == std::string::npos) return {};
+    const std::size_t value_start = start + marker.size();
+    const std::size_t value_end = json.find('"', value_start);
+    return value_end == std::string::npos ? std::string{} :
+                                            json.substr(value_start, value_end - value_start);
+}
+
 struct ImuSnapshot {
     bool available = false;
     std::uint64_t timestamp_ns = 0;
@@ -547,7 +561,8 @@ std::string calibration_json(
     std::ostringstream out;
     out << std::setprecision(10) << "{\"available\":true"
         << ",\"ready\":" << (rectifier->ready() ? "true" : "false")
-        << ",\"image_space\":\"stereo_rectified\""
+        << ",\"image_space\":\"source_fisheye\""
+        << ",\"extrinsics_convention\":\"p_cam1=R_cam1_cam0*p_cam0+t_cam1_cam0; p_cam0=R_cam0_imu*p_imu+t_cam0_imu\""
         << ",\"calibration_width\":" << calibration.calibration_size.width
         << ",\"calibration_height\":" << calibration.calibration_size.height
         << ",\"right_origin_in_left\":[" << right_origin[0] << ','
@@ -807,11 +822,24 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
         return;
     }
     if (first_line.rfind("POST /api/recording/stop ", 0) == 0) {
-        send_json(socket_fd, control_request(options.control_socket, "stop_recording"));
+        const std::string response = control_request(options.control_socket, "stop_recording");
+        const std::string session = json_string_field(response, "session");
+        if (!session.empty() && !options.algorithm_control_socket.empty()) {
+            (void)control_request(options.algorithm_control_socket, "snapshot " + session, 5000);
+        }
+        send_json(socket_fd, response);
         close_client();
         return;
     }
     if (first_line.rfind("POST /api/capture/stop ", 0) == 0) {
+        const std::string status = control_request(options.control_socket, "status");
+        const std::string session = json_string_field(status, "session");
+        if (!session.empty() && status.find("\"recording\":true") != std::string::npos) {
+            (void)control_request(options.control_socket, "stop_recording", 5000);
+            if (!options.algorithm_control_socket.empty()) {
+                (void)control_request(options.algorithm_control_socket, "snapshot " + session, 5000);
+            }
+        }
         send_json(socket_fd, control_request(options.control_socket, "shutdown"));
         close_client();
         return;
@@ -885,7 +913,7 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
 <header class="topbar"><div class="brand"><div class="mark"></div><div><h1>FaySense VI Capture</h1><p>stereo inertial acquisition / live operations</p></div></div><div class="controls"><span id="captureChip" class="chip"><i></i>CAPTURE</span><span id="recordChip" class="chip"><i></i>STANDBY</span><button id="spatialBtn" class="btn spatial" disabled>Spatial pending</button><button id="recordBtn" class="btn record">Start recording</button><button id="captureBtn" class="btn stop">Stop capture</button></div></header>
 <section class="layout">
 <section class="panel stream-panel"><div class="panel-head"><h2>Stereo stream</h2><span id="streamState">Waiting for sensor</span></div><div class="frame-wrap"><div class="image-stage"><img id="stereoImage" src="/stream.mjpg" alt="Live stereo stream"><canvas id="handOverlay"></canvas></div></div><div class="meta"><div><b>Camera</b><strong>FS-VI80-S80C</strong></div><div><b>Per eye</b><strong id="cameraResolution">--</strong></div><div><b>Source rate</b><strong id="cameraFps">--</strong></div><div><b>Sensor timestamp</b><strong id="frameTimestamp">--</strong></div></div><div class="imu-dock"><section class="imu-panel"><div class="subhead"><h3>IMU telemetry</h3><span id="imuDisplayRate">30 Hz display</span></div><div class="telemetry"><div id="gyroBars"></div><div id="accelBars"></div></div></section><section class="imu-panel"><div class="subhead"><h3>IMU attitude</h3><span>complementary estimate</span></div><div class="orientation"><canvas id="attitudeCanvas" width="620" height="330"></canvas></div></section></div><div class="raw-status"><span>frame <strong id="footerFrame">--</strong> · IMU source <strong id="footerImuRate">--</strong> · Hand 3D <strong id="footerHand">--</strong></span><span id="footerState">control channel pending</span></div></section>
-<aside class="side"><section class="panel status-panel"><div class="panel-head"><h2>System status</h2><span id="statusText">Connecting</span></div><div class="metric-grid"><div class="metric"><label>Recorded frames</label><strong id="frames">--</strong><small id="frameDrops">drop --</small></div><div class="metric"><label>VIO latency</label><strong id="vioLatency">--</strong><small id="vioAverage">avg --</small></div><div class="metric"><label>Hand 3D</label><strong id="handCount">--</strong><small id="handPerf">waiting</small></div></div></section><section class="panel"><div class="panel-head"><h2>VIO position</h2><span>45° corner / metres</span></div><div class="vio-box"><canvas id="vioCanvas" width="760" height="320"></canvas><div class="vio-values"><span>X: <strong id="vioX">--</strong></span><span>Y: <strong id="vioY">--</strong></span><span>Z: <strong id="vioZ">--</strong></span></div></div></section><section class="panel spatial-panel"><div class="panel-head"><h2>Spatial view</h2><span id="sceneState">overhead worktable</span></div><div class="scene"><canvas id="sceneCanvas" width="760" height="470"></canvas><div class="legend"><span>Stereo frames</span><span class="imu">IMU frame</span><span class="left">Left hand</span><span class="right">Right hand</span></div><div id="sceneNote" class="scene-note">SDK-calibrated sensor frames · rectified hand coordinates.</div></div></section></aside>
+<aside class="side"><section class="panel status-panel"><div class="panel-head"><h2>System status</h2><span id="statusText">Connecting</span></div><div class="metric-grid"><div class="metric"><label>Recorded frames</label><strong id="frames">--</strong><small id="frameDrops">drop --</small></div><div class="metric"><label>VIO latency</label><strong id="vioLatency">--</strong><small id="vioAverage">avg --</small></div><div class="metric"><label>Hand 3D</label><strong id="handCount">--</strong><small id="handPerf">waiting</small></div></div></section><section class="panel"><div class="panel-head"><h2>VIO position</h2><span>45° corner / metres</span></div><div class="vio-box"><canvas id="vioCanvas" width="760" height="320"></canvas><div class="vio-values"><span>X: <strong id="vioX">--</strong></span><span>Y: <strong id="vioY">--</strong></span><span>Z: <strong id="vioZ">--</strong></span></div></div></section><section class="panel spatial-panel"><div class="panel-head"><h2>Spatial view</h2><span id="sceneState">overhead worktable</span></div><div class="scene"><canvas id="sceneCanvas" width="760" height="470"></canvas><div class="legend"><span>Stereo frames</span><span class="imu">IMU frame</span><span class="left">Left hand</span><span class="right">Right hand</span></div><div id="sceneNote" class="scene-note">SDK factory extrinsics · camera0 coordinate frame · source fisheye hand rays.</div></div></section></aside>
 </section>
 </main>
 <script>
@@ -900,7 +928,7 @@ function vioActive(){const s=state.spatial||{},v=s.vio||{};return !!(s.available
 function handActive(){const s=state.spatial||{},h=s.hand||{};return !!(s.available&&s.enabled&&h.configured&&h.running)}
 function resetSpatialData(){state.hands={hands:[],image_hands:{left:[],right:[]}};state.handHistory=[];state.spatialHands=[];state.spatialHandFrame=0;state.traj={points:[]};state.pose={available:false};state.vio={available:false};handFilters.clear()}
 function applySpatial(spatial){const previous=state.spatial||{},available=!!(spatial&&spatial.available!==false&&spatial.ok!==false);state.spatial=available?spatial:{available:false,enabled:false,configured:false,healthy:false,generation:previous.generation||0,vio:{configured:false,running:false},hand:{configured:false,running:false}};const s=state.spatial,button=$("spatialBtn"),changed=Number(previous.generation||0)!==Number(s.generation||0)||!!previous.enabled!==!!s.enabled;button.disabled=!s.available||!s.configured;if(!s.available){button.textContent="Spatial unavailable";button.className="btn spatial"}else if(!s.configured){button.textContent="Spatial disabled in config";button.className="btn spatial"}else if(s.enabled&&s.healthy===false){button.textContent="Restart spatial";button.className="btn spatial degraded"}else if(s.enabled){button.textContent="Disable spatial";button.className="btn spatial active"}else{button.textContent="Enable spatial";button.className="btn spatial"}if(changed||!s.enabled)resetSpatialData();if(!vioActive()){setText("vioLatency",s.enabled&&s.vio&&s.vio.configured?"INIT":"OFF");setText("vioAverage",s.vio&&s.vio.configured?(s.enabled?"initializing":"spatial disabled"):"disabled in config");setText("vioX","--");setText("vioY","--");setText("vioZ","--")}if(!handActive()){setText("handCount",s.enabled&&s.hand&&s.hand.configured?"INIT":"OFF");setText("handPerf",s.hand&&s.hand.configured?(s.enabled?"initializing":"spatial disabled"):"disabled in config");setText("footerHand","--")}}
-function applyCalibration(calibration){if(!calibration||calibration.available===false)return;state.calibration=calibration;const o=calibration.imu_origin_in_left||[0,0,0];setText("sceneNote",`SDK extrinsics · IMU ${fmt(o[0]*1000,1)}, ${fmt(o[1]*1000,1)}, ${fmt(o[2]*1000,1)} mm from CAM L · rectified hand coordinates`)}
+function applyCalibration(calibration){if(!calibration||calibration.available===false)return;state.calibration=calibration;const i=calibration.imu_origin_in_left||[0,0,0],r=calibration.right_origin_in_left||[0,0,0];setText("sceneNote",`SDK factory extrinsics · CAM R ${fmt(r[0]*1000,1)}, ${fmt(r[1]*1000,1)}, ${fmt(r[2]*1000,1)} mm · IMU ${fmt(i[0]*1000,1)}, ${fmt(i[1]*1000,1)}, ${fmt(i[2]*1000,1)} mm in CAM L`)}
 function createBars(target,labels,unit){const controls=[];for(const name of labels){const row=document.createElement("div");row.className="axis";row.innerHTML="<code>"+name+"</code><div class=\"track\"><span class=\"fill\"></span></div><output>0.00 "+unit+"</output>";$(target).appendChild(row);controls.push({fill:row.querySelector(".fill"),output:row.querySelector("output"),unit})}return controls}
 const gyroUi=createBars("gyroBars",["GX","GY","GZ"],"rad/s"),accelUi=createBars("accelBars",["AX","AY","AZ"],"m/s²");
 function updateBars(controls,values,scale){controls.forEach((item,index)=>{const value=Number(values[index]||0),ratio=Math.min(1,Math.abs(value)/scale),left=value>=0?50:50-ratio*50;item.fill.className="fill "+(value<0?"neg":"");item.fill.style.left=left+"%";item.fill.style.width=(ratio*50)+"%";item.output.textContent=fmt(value,2)+" "+item.unit})}
@@ -910,7 +938,7 @@ function iso(point){const yaw=Math.PI/4,pitch=Math.PI/6,x=Math.cos(yaw)*point[0]
 function drawVio(){const c=$("vioCanvas"),g=c.getContext("2d"),w=c.width,h=c.height;g.fillStyle="#0d1216";g.fillRect(0,0,w,h);if(!vioActive()){const s=state.spatial||{},v=s.vio||{},message=!s.available?"Waiting for algorithm supervisor":!s.enabled?"Spatial computing disabled":!v.configured?"VIO disabled by configuration":"Initializing Basalt VIO";g.fillStyle="#84919b";g.font="13px system-ui";g.fillText(message,18,26);return}let points=(state.traj.points||[]).slice(-600);if(state.pose.available&&state.pose.point){const p=state.pose.point;if(!points.length||points[points.length-1].some((v,i)=>Math.abs(v-p[i])>1e-7))points.push(p)}if(!points.length){g.fillStyle="#84919b";g.font="13px system-ui";g.fillText("Waiting for Basalt pose",18,26);return}const projected=points.map(iso),originProjected=iso([0,0,0]),xs=projected.map(p=>p[0]).concat(originProjected[0]),ys=projected.map(p=>p[1]).concat(originProjected[1]),minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys),range=Math.max(maxX-minX,maxY-minY,.08)*1.35,cx=(minX+maxX)/2,cy=(minY+maxY)/2,P=q=>[w/2+(q[0]-cx)*w/range,h/2-(q[1]-cy)*h/range],origin=P(originProjected);const axisLength=range*.18,axes=[[[axisLength,0,0],"#48c7d8","X"],[[0,axisLength,0],"#62d58b","Y"],[[0,0,axisLength],"#ed6a69","Z"]];axes.forEach(([axis,color,label])=>{const q=P(iso(axis));g.strokeStyle=color;g.lineWidth=2;g.beginPath();g.moveTo(...origin);g.lineTo(...q);g.stroke();g.fillStyle=color;g.font="10px ui-monospace";g.fillText(label,q[0]+4,q[1])});g.strokeStyle="#48c7d8";g.lineWidth=2.5;g.beginPath();projected.forEach((p,i)=>{const q=P(p);i?g.lineTo(...q):g.moveTo(...q)});g.stroke();g.fillStyle="#62d58b";g.beginPath();g.arc(...origin,5,0,Math.PI*2);g.fill();const end=P(projected[projected.length-1]);g.fillStyle="#ed6a69";g.beginPath();g.arc(...end,5,0,Math.PI*2);g.fill();const last=state.pose.available&&state.pose.point?state.pose.point:points[points.length-1];setText("vioX",fmt(last[0],4));setText("vioY",fmt(last[1],4));setText("vioZ",fmt(last[2],4))}
 function drawSkeleton(g,landmarks,color,project){g.strokeStyle=color;g.lineWidth=3;for(const [a,b] of BONES){if(!landmarks[a]||!landmarks[b])continue;const p=project(landmarks[a]),q=project(landmarks[b]);g.beginPath();g.moveTo(...p);g.lineTo(...q);g.stroke()}g.fillStyle=color;for(const point of landmarks){if(!point)continue;const p=project(point);g.beginPath();g.arc(...p,4,0,Math.PI*2);g.fill()}}
 function vsub(a,b){return a.map((v,i)=>v-b[i])}function vadd(a,b){return a.map((v,i)=>v+b[i])}function vscale(a,s){return a.map(v=>v*s)}function vdot(a,b){return a.reduce((s,v,i)=>s+v*b[i],0)}function vcross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}function vnorm(a){const n=Math.hypot(...a)||1;return a.map(v=>v/n)}
-const SCENE_EYE=[0,-2.2,.02],SCENE_TARGET=[0,.5,.82],SCENE_FORWARD=vnorm(vsub(SCENE_TARGET,SCENE_EYE)),SCENE_RIGHT=vnorm(vcross(SCENE_FORWARD,[0,-1,0])),SCENE_UP=vcross(SCENE_RIGHT,SCENE_FORWARD);
+const SCENE_EYE=[0,-2.35,-.18],SCENE_TARGET=[0,.55,1.05],SCENE_FORWARD=vnorm(vsub(SCENE_TARGET,SCENE_EYE)),SCENE_RIGHT=vnorm(vcross(SCENE_FORWARD,[0,-1,0])),SCENE_UP=vcross(SCENE_RIGHT,SCENE_FORWARD);
 function sceneProject(point,w,h){const q=vsub(point,SCENE_EYE),depth=Math.max(.04,vdot(q,SCENE_FORWARD)),focal=Math.min(w,h)*1.02;return[w*.5+vdot(q,SCENE_RIGHT)*focal/depth,h*.54-vdot(q,SCENE_UP)*focal/depth]}
 function matColumn(matrix,index){return[matrix[0][index],matrix[1][index],matrix[2][index]]}
 function drawFrame(g,P,origin,matrix,label,offset){const physical=P(origin),o=[physical[0]+offset[0],physical[1]+offset[1]];g.save();g.setLineDash([3,3]);g.strokeStyle="rgba(184,198,206,.36)";g.lineWidth=1;g.beginPath();g.moveTo(...physical);g.lineTo(...o);g.stroke();g.restore();g.fillStyle="#dce6ec";g.beginPath();g.arc(...physical,2.8,0,Math.PI*2);g.fill();g.fillStyle="#10161b";g.strokeStyle="#73838d";g.lineWidth=1;g.beginPath();g.arc(...o,5,0,Math.PI*2);g.fill();g.stroke();for(let i=0;i<3;i++){const projected=P(vadd(origin,vscale(matColumn(matrix,i),.12))),direction=vnorm([projected[0]-physical[0],projected[1]-physical[1]]),q=[o[0]+direction[0]*24,o[1]+direction[1]*24];g.strokeStyle=FRAME_AXES[i];g.lineWidth=2.4;g.beginPath();g.moveTo(...o);g.lineTo(...q);g.stroke();g.fillStyle=FRAME_AXES[i];g.beginPath();g.arc(...q,2.8,0,Math.PI*2);g.fill()}g.fillStyle="#d8e2e8";g.font="10px ui-monospace";const tw=g.measureText(label).width;g.fillText(label,o[0]-tw*.5,o[1]-11)}
@@ -992,7 +1020,8 @@ int main(int argc, char** argv) {
                 rectifier.reset();
             }
         }
-        auto cache = std::make_shared<JpegCache>(reader, options, rectifier);
+        auto cache = std::make_shared<JpegCache>(
+            reader, options, options.rectify_preview ? rectifier : nullptr);
         cache->start();
         auto imu_monitor = std::make_shared<ImuMonitor>(options.imu_shm_name);
         imu_monitor->start();

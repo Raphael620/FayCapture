@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d video)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d video dnn)
 
 set(FAYS_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../FaysSense_VI_Kit_Release-v3.9.0"
     CACHE PATH "Path to FaysSense VIKit SDK")
@@ -33,18 +33,6 @@ if(FAY_ENABLE_RKNN)
     target_link_libraries(fay_rknn_inspect PRIVATE "${RKNN_RUNTIME_LIBRARY}")
     target_compile_options(fay_rknn_inspect PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 
-    add_executable(fay_hand_tracker
-        src/hand_tracker.cpp
-        src/rknn_model.cpp
-        src/preview_shm.cpp
-        src/stereo_rectifier.cpp
-    )
-    target_include_directories(fay_hand_tracker PRIVATE
-        include "${FAYS_SDK_ROOT}/include" "${RKNN_INCLUDE_DIR}")
-    target_link_libraries(fay_hand_tracker PRIVATE
-        Threads::Threads "${RKNN_RUNTIME_LIBRARY}" ${OpenCV_LIBS})
-    target_compile_options(fay_hand_tracker PRIVATE
-        -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
 if(FAY_ENABLE_ORB_SLAM3)
@@ -138,6 +126,13 @@ add_executable(fay_vio_lk_pnp
     src/vio_input_shm.cpp
 )
 
+add_executable(fay_hand_tracker
+    src/hand_tracker.cpp
+    src/hand_model.cpp
+    src/preview_shm.cpp
+    src/stereo_rectifier.cpp
+)
+
 target_include_directories(fay_capture PRIVATE
     include
     "${FAYS_SDK_ROOT}/include"
@@ -175,6 +170,18 @@ target_link_libraries(fay_vio_lk_pnp PRIVATE
     ${OpenCV_LIBS}
 )
 
+target_include_directories(fay_hand_tracker PRIVATE
+    include
+    "${FAYS_SDK_ROOT}/include"
+)
+target_link_libraries(fay_hand_tracker PRIVATE Threads::Threads ${OpenCV_LIBS})
+if(FAY_ENABLE_RKNN)
+    target_include_directories(fay_hand_tracker PRIVATE "${RKNN_INCLUDE_DIR}")
+    target_link_libraries(fay_hand_tracker PRIVATE "${RKNN_RUNTIME_LIBRARY}")
+    target_compile_definitions(fay_hand_tracker PRIVATE FAY_HAS_RKNN=1)
+    target_sources(fay_hand_tracker PRIVATE src/rknn_model.cpp)
+endif()
+
 target_compile_options(fay_capture PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
@@ -185,6 +192,9 @@ target_compile_options(fay_algorithm_supervisor PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 target_compile_options(fay_vio_lk_pnp PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+)
+target_compile_options(fay_hand_tracker PRIVATE
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 )
 

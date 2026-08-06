@@ -9,11 +9,12 @@ FaysSense VIKit SDK 3.9.0 为基础，运行目标为 RK3588（aarch64）。它�
 
 ## 特性
 
-- 25 FPS 双目灰度图像与约 1 kHz IMU 的硬件纳秒时间戳采集。
+- 25 FPS 双目 RGB 图像与约 1 kHz IMU 的硬件纳秒时间戳采集。
 - 回调热路径只做校验、复制和有界入队；无 UI、编码、网络或磁盘 I/O。
 - 三种互斥采集模式：无落盘预览、原始可复现记录、FFV1 无损压缩录像。
 - 独立 `fay_preview` 进程提供 MJPEG 和轻量轨迹页面，不影响采集回调。
-- 预览和 Hand Tracker 共用 SDK 工厂鱼眼矫正映射；Hand 三维结果回到左目原始光学坐标，并带有形状约束。
+- 预览和 Hand Tracker 默认使用原始鱼眼图像；Hand 三角化仅在几何阶段用 SDK 鱼眼标定反投影射线。
+- Hand 推理优先使用 RKNN/NPU；没有 RKNN 构建或模型时自动回退到 OpenCV DNN ONNX CPU 后端。
 - VIO 输入以独立共享内存环发布完整图像/IMU 时间序列，而非使用 Web 的 latest-frame 预览流。
 - 支持 Basalt（推荐）、ORB-SLAM3 和轻量 LK-PnP 三条实验 VIO 链路。
 
@@ -108,6 +109,14 @@ scripts/run_rk3588_pipeline.sh --disable-vio --enable-hand
 联合脚本默认网页录制模式为 `mpp`、MPP H.265 固定 QP 18，这是质量与体积的平衡档。严格无损
 归档可用 `--record-mode ffv1`；需要最大压缩性能时可调节 `--mpp-qp`（QP 越低质量越高、文件越大）。
 每个录制会话都会直接生成用户可读的 `imu.csv`，同时保留固定长度 `imu.bin` 供高性能解析和旧工具兼容。
+浏览器停止录制时会立即把该时刻的 `vio.csv`、`hands.jsonl` 和算法状态快照写入当前 session。
+
+无需 pip 依赖即可转换成 HumanEgo 每帧文档序列：
+
+```bash
+python3 tools/convert_to_humanego.py /home/pi/captures/<session>
+# 不给 session 参数时，自动选择当前目录最新且文件齐全的会话
+```
 
 RK3588 桌面可双击 `FaySense Capture` 一键启动；安装或更新快捷方式使用
 `scripts/install_desktop_launcher.sh`。Web 页的 `Disable spatial` 会停止 Basalt 和 RKNN Hand，

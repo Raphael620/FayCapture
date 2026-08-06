@@ -27,7 +27,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "fay_capture/preview_shm.hpp"
-#include "fay_capture/rknn_model.hpp"
+#include "fay_capture/hand_model.hpp"
 #include "fay_capture/stereo_rectifier.hpp"
 
 namespace {
@@ -42,6 +42,7 @@ struct Options {
     std::string shm_name = "/fay_capture_preview";
     std::filesystem::path detector_path;
     std::filesystem::path landmark_path;
+    std::filesystem::path anchors_path;
     std::filesystem::path calibration_path;
     std::filesystem::path output_path;
     std::filesystem::path status_path = "/tmp/fay_hand_status.json";
@@ -65,6 +66,7 @@ struct PalmRegion {
     float side = 0.0F;
     cv::Rect2f detector_box;
     float rotation_degrees = 0.0F;
+    std::array<cv::Point2f, 7> detector_keypoints{};
 };
 
 struct Hand2d {
@@ -74,6 +76,7 @@ struct Hand2d {
     float detector_score = 0.0F;
     float presence = 0.0F;
     float right_hand_score = 0.0F;
+    bool world_points_metric = false;
 };
 
 struct HandPerformance {
@@ -118,6 +121,7 @@ Options parse_options(int argc, char** argv) {
         if (argument == "--shm") options.shm_name = next();
         else if (argument == "--detector") options.detector_path = next();
         else if (argument == "--landmark") options.landmark_path = next();
+        else if (argument == "--anchors") options.anchors_path = next();
         else if (argument == "--calib") options.calibration_path = next();
         else if (argument == "--output") options.output_path = next();
         else if (argument == "--status") options.status_path = next();
@@ -132,6 +136,7 @@ Options parse_options(int argc, char** argv) {
                       << " --detector MODEL --landmark MODEL --calib YAML [options]\n"
                       << "  --shm NAME              Full-resolution latest-frame shared memory\n"
                       << "  --output FILE           Optional timestamped JSONL recording\n"
+                      << "  --anchors FILE          MediaPipe palm anchors (.npy) for ONNX\n"
                       << "  --status FILE           Atomic live JSON (default: /tmp/fay_hand_status.json)\n"
                       << "  --max-fps FPS           Processing cap (default: 20)\n"
                       << "  --detector-interval N   Detect every N tracked frames (default: 5)\n";
@@ -203,23 +208,100 @@ public:
         }
     }
 
+    bool load_onnx_anchors(const std::filesystem::path& path, std::string& error) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input.is_open()) {
+            error = "cannot open ONNX anchors: " + path.string();
+            return false;
+        }
+        std::string bytes((std::istreambuf_iterator<char>(input)),
+                          std::istreambuf_iterator<char>());
+        if (bytes.size() < 16U || bytes.compare(0, 6, "\x93NUMPY", 6) != 0) {
+            error = "invalid NumPy anchors header: " + path.string();
+            return false;
+        }
+        if (bytes.size() < 10U) {
+            error = "invalid NumPy anchors header";
+            return false;
+        }
+        const std::uint16_t header_length = static_cast<std::uint16_t>(
+            static_cast<unsigned char>(bytes[8]) |
+            (static_cast<unsigned char>(bytes[9]) << 8U));
+        const std::string header = bytes.substr(10U, header_length);
+        const std::size_t shape_pos = header.find("'shape'");
+        if (shape_pos == std::string::npos || header.find("2944", shape_pos) == std::string::npos) {
+            error = "ONNX anchors must have shape 2944x4";
+            return false;
+        }
+        const std::size_t data_start = 10U + header_length;
+        if (data_start > bytes.size()) {
+            error = "invalid NumPy anchors header length";
+            return false;
+        }
+        if (bytes.size() < data_start + 2944U * 4U * sizeof(double)) {
+            error = "truncated ONNX anchors";
+            return false;
+        }
+        anchors_onnx_.clear();
+        anchors_onnx_.reserve(2944U);
+        for (std::size_t index = 0; index < 2944U; ++index) {
+            double values[4]{};
+            std::memcpy(values, bytes.data() + data_start + index * sizeof(values),
+                        sizeof(values));
+            anchors_onnx_.push_back({static_cast<float>(values[0]),
+                                     static_cast<float>(values[1]),
+                                     static_cast<float>(values[2]),
+                                     static_cast<float>(values[3])});
+        }
+        onnx_ = true;
+        return true;
+    }
+
     std::vector<PalmRegion> decode(const std::vector<float>& regressions,
                                    const std::vector<float>& scores, float threshold,
                                    const Letterbox& transform, int source_width,
                                    int source_height) const {
         struct Candidate { PalmRegion region; };
         std::vector<Candidate> candidates;
-        if (scores.size() != anchors_.size() || regressions.size() != anchors_.size() * 18U) {
+        const std::size_t anchor_count = onnx_ ? anchors_onnx_.size() : anchors_.size();
+        if (scores.size() != anchor_count || regressions.size() != anchor_count * 18U) {
             return {};
         }
-        for (std::size_t index = 0; index < anchors_.size(); ++index) {
+        for (std::size_t index = 0; index < anchor_count; ++index) {
             const float score = sigmoid(scores[index]);
             if (score < threshold) continue;
             const float* value = regressions.data() + index * 18U;
-            const float center_x = value[0] + anchors_[index].x * 192.0F;
-            const float center_y = value[1] + anchors_[index].y * 192.0F;
-            const float box_width = std::abs(value[2]);
-            const float box_height = std::abs(value[3]);
+            float center_x = 0.0F;
+            float center_y = 0.0F;
+            float box_width = 0.0F;
+            float box_height = 0.0F;
+            std::array<cv::Point2f, 7> keypoints{};
+            if (onnx_) {
+                const Anchor& anchor = anchors_onnx_[index];
+                center_x = (value[0] / 256.0F) * anchor.width + anchor.center_x;
+                center_y = (value[1] / 256.0F) * anchor.height + anchor.center_y;
+                box_width = (value[2] / 256.0F) * anchor.width;
+                box_height = (value[3] / 256.0F) * anchor.height;
+                for (std::size_t point = 0; point < keypoints.size(); ++point) {
+                    const std::size_t offset = 4U + point * 2U;
+                    keypoints[point] = {
+                        (value[offset] / 256.0F) * anchor.width + anchor.center_x,
+                        (value[offset + 1U] / 256.0F) * anchor.height + anchor.center_y};
+                }
+                center_x *= 256.0F;
+                center_y *= 256.0F;
+                box_width *= 256.0F;
+                box_height *= 256.0F;
+                for (cv::Point2f& point : keypoints) {
+                    point.x = (point.x * 256.0F - transform.pad_x) / transform.scale;
+                    point.y = (point.y * 256.0F - transform.pad_y) / transform.scale;
+                }
+            } else {
+                center_x = value[0] + anchors_[index].x * 192.0F;
+                center_y = value[1] + anchors_[index].y * 192.0F;
+                box_width = std::abs(value[2]);
+                box_height = std::abs(value[3]);
+            }
             const float x = (center_x - box_width * 0.5F - transform.pad_x) / transform.scale;
             const float y = (center_y - box_height * 0.5F - transform.pad_y) / transform.scale;
             const float width = box_width / transform.scale;
@@ -228,9 +310,26 @@ public:
             box &= cv::Rect2f{0.0F, 0.0F, static_cast<float>(source_width),
                               static_cast<float>(source_height)};
             if (box.width < 4.0F || box.height < 4.0F) continue;
-            const float side = std::max(box.width, box.height) * 2.0F;
-            candidates.push_back({PalmRegion{score, box.x + box.width * 0.5F,
-                                              box.y + box.height * 0.5F, side, box}});
+            float roi_x = box.x + box.width * 0.5F;
+            float roi_y = box.y + box.height * 0.5F;
+            float side = std::max(box.width, box.height) * 2.0F;
+            float rotation = 0.0F;
+            if (onnx_) {
+                // MediaPipe detection2roi: use the detector wrist and middle
+                // finger-base keypoints to rotate and enlarge the landmark ROI.
+                roi_x = box.x + box.width * 0.5F;
+                roi_y = box.y + box.height * 0.5F - 0.5F * box.width;
+                side = box.width * 2.6F;
+                const cv::Point2f wrist = keypoints[0];
+                const cv::Point2f middle = keypoints[2];
+                rotation = static_cast<float>(std::atan2(wrist.y - middle.y,
+                                                         wrist.x - middle.x) * 180.0 / CV_PI - 90.0);
+                while (rotation > 180.0F) rotation -= 360.0F;
+                while (rotation < -180.0F) rotation += 360.0F;
+            }
+            PalmRegion region{score, roi_x, roi_y, side, box, rotation};
+            region.detector_keypoints = keypoints;
+            candidates.push_back({region});
         }
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& left,
                                                             const Candidate& right) {
@@ -248,21 +347,25 @@ public:
     }
 
 private:
+    struct Anchor { float center_x; float center_y; float width; float height; };
     std::vector<cv::Point2f> anchors_;
+    std::vector<Anchor> anchors_onnx_;
+    bool onnx_ = false;
 };
 
 std::vector<PalmRegion> detect_palms(const cv::Mat& image,
-                                     fay_capture::RknnModel& detector,
+                                     fay_capture::HandModel& detector,
                                      const PalmDecoder& decoder,
                                      const Options& options, std::string& error) {
-    Letterbox detector_input = letterbox_rgb(image, 192, 192);
+    const int input_size = static_cast<int>(detector.input_width());
+    Letterbox detector_input = letterbox_rgb(image, input_size, input_size);
     std::vector<std::vector<float>> detector_output;
-    if (!detector.infer(detector_input.pixels.ptr<std::uint8_t>(),
-                        detector_input.pixels.total() * detector_input.pixels.elemSize(),
-                        detector_output, error) || detector_output.size() != 2U) {
+    if (!detector.infer(detector_input.pixels, detector_output, error) ||
+        detector_output.size() != 2U) {
         return {};
     }
-    std::size_t regression_index = detector_output[0].size() == 2016U * 18U ? 0U : 1U;
+    std::size_t regression_index = detector_output[0].size() == 2016U * 18U ||
+                                           detector_output[0].size() == 2944U * 18U ? 0U : 1U;
     const std::size_t score_index = 1U - regression_index;
     return decoder.decode(detector_output[regression_index], detector_output[score_index],
                           options.detector_threshold, detector_input,
@@ -271,50 +374,63 @@ std::vector<PalmRegion> detect_palms(const cv::Mat& image,
 
 std::vector<Hand2d> run_landmarks(const cv::Mat& image,
                                   const std::vector<PalmRegion>& palms,
-                                  fay_capture::RknnModel& landmark,
+                                  fay_capture::HandModel& landmark,
                                   const Options& options, std::string& error) {
     std::vector<Hand2d> hands;
     for (const PalmRegion& palm : palms) {
         const double crop_side = std::max(8.0, static_cast<double>(palm.side));
-        const double crop_scale = 224.0 / crop_side;
+        const double model_size = static_cast<double>(landmark.input_width());
+        const double crop_scale = model_size / crop_side;
         const double radians = static_cast<double>(palm.rotation_degrees) * CV_PI / 180.0;
         const double alpha = crop_scale * std::cos(radians);
         const double beta = crop_scale * std::sin(radians);
         const cv::Matx23d source_to_crop{
-            alpha, beta, 112.0 - alpha * palm.center_x - beta * palm.center_y,
-            -beta, alpha, 112.0 + beta * palm.center_x - alpha * palm.center_y};
+            alpha, beta, model_size * 0.5 - alpha * palm.center_x - beta * palm.center_y,
+            -beta, alpha, model_size * 0.5 + beta * palm.center_x - alpha * palm.center_y};
         cv::Matx23d crop_to_source{};
         cv::invertAffineTransform(source_to_crop, crop_to_source);
         cv::Mat crop;
-        cv::warpAffine(image, crop, source_to_crop, {224, 224}, cv::INTER_LINEAR,
+        cv::warpAffine(image, crop, source_to_crop,
+                       {static_cast<int>(model_size), static_cast<int>(model_size)}, cv::INTER_LINEAR,
                        cv::BORDER_CONSTANT, cv::Scalar::all(0));
         cv::cvtColor(crop, crop, cv::COLOR_BGR2RGB);
         std::vector<std::vector<float>> output;
-        if (!landmark.infer(crop.ptr<std::uint8_t>(), crop.total() * crop.elemSize(), output, error) ||
-            output.size() < 4U || output[0].size() != 63U || output[3].size() != 63U) {
+        if (!landmark.infer(crop, output, error) || output.size() < 3U ||
+            output[0].size() != 63U) {
             return {};
         }
-        const float presence = probability(output[1][0]);
+        std::size_t presence_index = 1U;
+        std::size_t handedness_index = 2U;
+        if (landmark.is_onnx()) {
+            // op11 model outputs are landmarks, lr, scores.
+            handedness_index = 1U;
+            presence_index = 2U;
+        }
+        if (output[presence_index].empty() || output[handedness_index].empty()) return {};
+        const float presence = probability(output[presence_index][0]);
         if (presence < options.presence_threshold) continue;
         Hand2d hand;
         hand.detector_box = palm.detector_box;
         hand.detector_score = palm.score;
         hand.presence = presence;
-        hand.right_hand_score = probability(output[2][0]);
+        hand.right_hand_score = probability(output[handedness_index][0]);
         for (std::size_t point = 0; point < hand.points.size(); ++point) {
             float x = output[0][point * 3U];
             float y = output[0][point * 3U + 1U];
-            if (std::max(std::abs(x), std::abs(y)) <= 2.0F) {
-                x *= 224.0F;
-                y *= 224.0F;
+            if (landmark.is_onnx() || std::max(std::abs(x), std::abs(y)) <= 2.0F) {
+                x *= static_cast<float>(model_size);
+                y *= static_cast<float>(model_size);
             }
             hand.points[point] = {
                 static_cast<float>(crop_to_source(0, 0) * x + crop_to_source(0, 1) * y +
                                    crop_to_source(0, 2)),
                 static_cast<float>(crop_to_source(1, 0) * x + crop_to_source(1, 1) * y +
                                    crop_to_source(1, 2))};
-            hand.world_points[point] = {output[3][point * 3U], output[3][point * 3U + 1U],
-                                        output[3][point * 3U + 2U]};
+            if (!landmark.is_onnx() && output.size() >= 4U && output[3].size() == 63U) {
+                hand.world_points[point] = {output[3][point * 3U], output[3][point * 3U + 1U],
+                                            output[3][point * 3U + 2U]};
+                hand.world_points_metric = true;
+            }
         }
         hands.push_back(hand);
     }
@@ -404,18 +520,28 @@ bool plausible_camera_shape(const StereoHand& hand) {
 
 StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                        const fay_capture::StereoRectifier& rectifier,
+                       cv::Size processing_size,
                        std::size_t left_index, std::size_t right_index) {
     std::vector<cv::Point2f> left_pixels(left.points.begin(), left.points.end());
     std::vector<cv::Point2f> right_pixels(right.points.begin(), right.points.end());
     const auto& calibration = rectifier.calibration();
-    const cv::Matx33d& left_rectified_camera =
-        rectifier.left_rectified_camera_matrix();
-    const cv::Matx33d& right_rectified_camera =
-        rectifier.right_rectified_camera_matrix();
-    const cv::Matx33d& left_from_rectified =
-        rectifier.left_rectification_rotation().t();
-    const cv::Matx33d& right_from_rectified =
-        rectifier.right_rectification_rotation().t();
+    std::array<cv::Matx33d, 2> camera = calibration.camera_matrix;
+    const double scale_x = static_cast<double>(processing_size.width) /
+                           calibration.calibration_size.width;
+    const double scale_y = static_cast<double>(processing_size.height) /
+                           calibration.calibration_size.height;
+    for (auto& matrix : camera) {
+        matrix(0, 0) *= scale_x;
+        matrix(0, 2) *= scale_x;
+        matrix(1, 1) *= scale_y;
+        matrix(1, 2) *= scale_y;
+    }
+    std::vector<cv::Point2f> left_normalized;
+    std::vector<cv::Point2f> right_normalized;
+    cv::fisheye::undistortPoints(left_pixels, left_normalized, camera[0],
+                                 calibration.distortion[0]);
+    cv::fisheye::undistortPoints(right_pixels, right_normalized, camera[1],
+                                 calibration.distortion[1]);
     StereoHand result;
     result.left_index = left_index;
     result.right_index = right_index;
@@ -424,19 +550,9 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
         -(right_to_left * calibration.translation_right_from_left);
     double error_sum = 0.0;
     for (std::size_t index = 0; index < result.points.size(); ++index) {
-        const cv::Vec3d left_rectified_ray{
-            (left_pixels[index].x - left_rectified_camera(0, 2)) /
-                left_rectified_camera(0, 0),
-            (left_pixels[index].y - left_rectified_camera(1, 2)) /
-                left_rectified_camera(1, 1), 1.0};
-        const cv::Vec3d right_rectified_ray{
-            (right_pixels[index].x - right_rectified_camera(0, 2)) /
-                right_rectified_camera(0, 0),
-            (right_pixels[index].y - right_rectified_camera(1, 2)) /
-                right_rectified_camera(1, 1), 1.0};
-        cv::Vec3d left_ray = left_from_rectified * left_rectified_ray;
+        cv::Vec3d left_ray{left_normalized[index].x, left_normalized[index].y, 1.0};
         cv::Vec3d right_ray = right_to_left *
-            (right_from_rectified * right_rectified_ray);
+            cv::Vec3d{right_normalized[index].x, right_normalized[index].y, 1.0};
         left_ray /= cv::norm(left_ray);
         right_ray /= cv::norm(right_ray);
         const cv::Vec3d w0 = -right_origin_left;
@@ -469,12 +585,13 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                                   ? std::numeric_limits<double>::infinity()
                                   : error_sum / static_cast<double>(result.stereo_valid_count);
 
-    // The landmark model is a coherent local hand model. Solve its pose against
-    // the rectified left image, then convert the result back to the original left
-    // optical frame. This keeps the JSON/VIO coordinate convention unchanged.
+    // RKNN's legacy model contains metric-ish local world landmarks.  ONNX's
+    // third coordinate is only relative depth, so it is intentionally excluded
+    // from PnP and the result remains direct fisheye stereo.
     const cv::Vec3f model_wrist = left.world_points[0];
     double raw_model_span = 0.0;
-    const bool model_shape_valid = plausible_model_shape(left.world_points, raw_model_span);
+    const bool model_shape_valid = left.world_points_metric &&
+                                   plausible_model_shape(left.world_points, raw_model_span);
     result.model_span_m = raw_model_span;
     if (model_shape_valid && result.stereo_valid_count >= 5U) {
         const double model_scale = 0.18 / raw_model_span;
@@ -488,7 +605,7 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
         }
         cv::Vec3d rotation_vector{};
         cv::Vec3d translation_vector{};
-        if (cv::solvePnP(object_points, left_pixels, left_rectified_camera, cv::noArray(),
+        if (cv::solvePnP(object_points, left_normalized, cv::Matx33d::eye(), cv::noArray(),
                          rotation_vector, translation_vector, false, cv::SOLVEPNP_ITERATIVE) &&
             translation_vector[2] > 0.05) {
             cv::Matx33d model_rotation;
@@ -499,7 +616,7 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
                 const cv::Vec3d rectified_point =
                     model_rotation * cv::Vec3d{point.x, point.y, point.z} +
                     translation_vector;
-                model_points[index] = left_from_rectified * rectified_point;
+                model_points[index] = rectified_point;
             }
             std::array<std::vector<double>, 3> translation_samples;
             constexpr std::array<std::size_t, 5> palm_indices{0U, 5U, 9U, 13U, 17U};
@@ -546,7 +663,8 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
             }
         }
     }
-    result.shape_valid = model_shape_valid && plausible_camera_shape(result);
+    result.shape_valid = plausible_camera_shape(result) &&
+                         (!left.world_points_metric || model_shape_valid);
     const double handedness_penalty =
         std::abs(left.right_hand_score - right.right_hand_score) > 0.35F ? 0.08 : 0.0;
     const double shape_cost = result.model_fitted ? result.shape_error_m : 0.05;
@@ -560,12 +678,13 @@ StereoHand triangulate(const Hand2d& left, const Hand2d& right,
 
 std::vector<StereoHand> pair_hands(const std::vector<Hand2d>& left,
                                    const std::vector<Hand2d>& right,
-                                   const fay_capture::StereoRectifier& rectifier) {
+                                   const fay_capture::StereoRectifier& rectifier,
+                                   cv::Size processing_size) {
     std::vector<StereoHand> candidates;
     for (std::size_t left_index = 0; left_index < left.size(); ++left_index) {
         for (std::size_t right_index = 0; right_index < right.size(); ++right_index) {
             StereoHand candidate = triangulate(left[left_index], right[right_index], rectifier,
-                                                left_index, right_index);
+                                                processing_size, left_index, right_index);
             const bool coherent_model = candidate.model_fitted &&
                                         candidate.stereo_valid_count >= 15U;
             const bool complete_direct_stereo = candidate.stereo_valid_count == 21U &&
@@ -695,12 +814,14 @@ void append_image_hands(std::ostringstream& out, const std::vector<Hand2d>& hand
 
 std::string make_json(const fay_capture::PreviewFrame& frame,
                       const std::vector<Hand2d>& left, const std::vector<Hand2d>& right,
-                      const std::vector<StereoHand>& stereo,
-                      const HandPerformance& performance,
-                      std::uint64_t frames_skipped, double display_scale) {
+                       const std::vector<StereoHand>& stereo,
+                       const HandPerformance& performance,
+                       std::uint64_t frames_skipped, double display_scale,
+                       const std::string& inference_backend) {
     std::ostringstream out;
     out << std::setprecision(9) << "{\"schema_version\":3,\"coordinate_frame\":\"camera0\""
-        << ",\"image_space\":\"stereo_rectified\",\"units\":\"metres\",\"frame_sequence\":" << frame.metadata.stream_sequence
+        << ",\"image_space\":\"source_fisheye\",\"inference_backend\":\""
+        << inference_backend << "\",\"units\":\"metres\",\"frame_sequence\":" << frame.metadata.stream_sequence
         << ",\"sdk_sequence\":" << frame.metadata.sdk_sequence
         << ",\"image_width\":" << frame.metadata.width
         << ",\"eye_height\":" << frame.metadata.height / 2U
@@ -791,19 +912,27 @@ int main(int argc, char** argv) {
         if (!rectifier.load(options.calibration_path, error)) {
             throw std::runtime_error(error);
         }
-        std::array<fay_capture::RknnModel, 2> detectors;
-        std::array<fay_capture::RknnModel, 2> landmarks;
-        if (!detectors[0].open(options.detector_path, RKNN_NPU_CORE_0, error) ||
-            !detectors[1].open(options.detector_path, RKNN_NPU_CORE_1, error) ||
-            !landmarks[0].open(options.landmark_path, RKNN_NPU_CORE_1, error) ||
-            !landmarks[1].open(options.landmark_path, RKNN_NPU_CORE_2, error)) {
+        std::array<fay_capture::HandModel, 2> detectors;
+        std::array<fay_capture::HandModel, 2> landmarks;
+        if (!detectors[0].open(options.detector_path, 0, error) ||
+            !detectors[1].open(options.detector_path, 1, error) ||
+            !landmarks[0].open(options.landmark_path, 1, error) ||
+            !landmarks[1].open(options.landmark_path, 2, error)) {
             throw std::runtime_error(error);
         }
-        if (detectors[0].input_width() != 192U || detectors[0].input_height() != 192U ||
-            detectors[1].input_width() != 192U || detectors[1].input_height() != 192U ||
-            landmarks[0].input_width() != 224U || landmarks[0].input_height() != 224U ||
-            landmarks[1].input_width() != 224U || landmarks[1].input_height() != 224U) {
-            throw std::runtime_error("unexpected RKNN model input dimensions");
+        if (detectors[0].is_onnx() != landmarks[0].is_onnx() ||
+            detectors[0].is_onnx() != detectors[1].is_onnx() ||
+            landmarks[0].is_onnx() != landmarks[1].is_onnx()) {
+            throw std::runtime_error("detector and landmark models must use the same backend");
+        }
+        const bool onnx_backend = detectors[0].is_onnx();
+        if ((!onnx_backend &&
+             (detectors[0].input_width() != 192U || detectors[0].input_height() != 192U ||
+              landmarks[0].input_width() != 224U || landmarks[0].input_height() != 224U)) ||
+            (onnx_backend &&
+             (detectors[0].input_width() != 256U || detectors[0].input_height() != 256U ||
+              landmarks[0].input_width() != 256U || landmarks[0].input_height() != 256U))) {
+            throw std::runtime_error("unexpected hand model input dimensions");
         }
         std::ofstream recording;
         if (!options.output_path.empty()) {
@@ -812,6 +941,14 @@ int main(int argc, char** argv) {
             if (!recording.is_open()) throw std::runtime_error("cannot open hand JSONL output");
         }
         PalmDecoder decoder;
+        if (onnx_backend) {
+            if (options.anchors_path.empty() ||
+                !decoder.load_onnx_anchors(options.anchors_path, error)) {
+                throw std::runtime_error(error.empty() ? "--anchors is required for ONNX" : error);
+            }
+        }
+        const std::string inference_backend = detectors[0].backend_name();
+        std::cerr << "Hand inference backend: " << inference_backend << '\n';
         fay_capture::PreviewFrame frame;
         std::uint64_t last_sequence = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t processed = 0;
@@ -876,19 +1013,9 @@ int main(int argc, char** argv) {
             const double display_scale =
                 static_cast<double>(source_eye_width) / processing_size.width;
             HandPerformance performance;
-            cv::Mat rectified_bgr[2];
-            const auto rectification_started = std::chrono::steady_clock::now();
-            if (!rectifier.ready() &&
-                !rectifier.prepare({bgr[0].cols, bgr[0].rows}, error)) {
-                throw std::runtime_error(error);
-            }
-            if (!rectifier.rectify(bgr[0], bgr[1], rectified_bgr[0], rectified_bgr[1], error)) {
-                throw std::runtime_error(error);
-            }
-            performance.rectification_ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - rectification_started).count();
-            bgr[0] = rectified_bgr[0];
-            bgr[1] = rectified_bgr[1];
+            // Detection and 2D landmarks stay in the source fisheye image.
+            // Only the rays are undistorted during stereo triangulation.
+            performance.rectification_ms = 0.0;
             std::array<std::vector<PalmRegion>, 2> palms;
             const bool have_stereo_tracks = !tracking_regions[0].empty() &&
                                             !tracking_regions[1].empty();
@@ -943,7 +1070,7 @@ int main(int argc, char** argv) {
 
             const auto geometry_started = std::chrono::steady_clock::now();
             std::vector<StereoHand> stereo =
-                pair_hands(image_hands[0], image_hands[1], rectifier);
+                pair_hands(image_hands[0], image_hands[1], rectifier, processing_size);
             handedness_stabilizer.update(stereo, frame.metadata.stream_sequence);
             performance.geometry_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - geometry_started).count();
@@ -964,7 +1091,8 @@ int main(int argc, char** argv) {
                                          : 0.95 * average_ms + 0.05 * performance.processing_ms;
             ++processed;
             const std::string payload = make_json(frame, image_hands[0], image_hands[1],
-                                                  stereo, performance, skipped, display_scale);
+                                                  stereo, performance, skipped, display_scale,
+                                                  inference_backend);
             write_atomic(options.status_path, payload);
             if (recording.is_open()) {
                 recording << payload << '\n';

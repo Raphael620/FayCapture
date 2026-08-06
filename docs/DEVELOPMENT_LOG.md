@@ -221,3 +221,21 @@
 - 新增 `/home/pi/Desktop/FayCapture.desktop` 和 `start_faycapture_desktop.sh`。启动脚本使用 `flock`
   防重入；连续执行桌面入口只产生一套 Capture/Supervisor/Preview/VIO/Hand。浏览器 `Stop capture`
   后所有进程正常返回 0、PID 文件清理，最终板端温度 35.2°C。
+
+## 2026-08-06：恢复鱼眼链路、ONNX 回退和 HumanEgo 导出
+
+- Preview 与 Hand Tracker 默认恢复 SDK 原始鱼眼图像。Hand 保留半分辨率、左右目并行、ROI tracking、
+  handedness 滞回和尺寸约束；2D 点只在三角化阶段用 SDK 工厂 KB4 标定反投影，JSON 改为
+  `image_space=source_fisheye`。实机 RKNN 结果 `rectification_ms=0`，约 16–18 Hz。
+- 再次核对 SDK 外参定义：右目原点在左目为 `-R_cam1_cam0^T t_cam1_cam0`，右目坐标轴为
+  `R_cam1_cam0^T`；IMU 原点和坐标轴分别为 `t_cam0_imu`、`R_cam0_imu`。当前设备数值约为
+  CAM R `(80.5, 0.94, 0.45) mm`、IMU `(-4.50, 14.44, -14.18) mm`，Spatial View 使用该关系。
+- 新增统一 `HandModel`：RKNN 仍为优先后端；无 RKNN 构建/模型时使用 OpenCV DNN ONNX CPU。
+  两份 opset 11 模型和 2944×4 anchors 随项目保存，不引入 ONNX Runtime。板端强制 ONNX 已成功
+  加载并输出状态；RK3588 CPU 约 1 Hz，仅作为兼容验证，正常板端继续使用 NPU。
+- 算法监管新增 `snapshot <session>`。浏览器 Stop recording 会在 MPP 文件完成后立刻保存
+  `hands.jsonl`/`vio.csv`/状态文件。实测 26 秒 MPP 会话生成 657 帧、25879 条 IMU，图像/IMU 软件
+  丢弃为 0，session 同时存在 `imu.csv` 和独立 Hand 快照。
+- 新增纯标准库 `tools/convert_to_humanego.py`，仅调用系统 ffmpeg/ffprobe。支持显式 session 或自动选
+  当前目录最新完整会话、左右目选择和最大帧数；按传感器时间戳生成 HumanEgo 的每帧 RGB、Camera、
+  Hands、SLAM、Phase 与 training JSON。实测从 H.265 会话导出 20 帧成功，其中 6 帧匹配 Hand。

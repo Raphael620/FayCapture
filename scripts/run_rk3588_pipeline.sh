@@ -71,8 +71,23 @@ VIO_ENABLED="$(normalize_bool "${FAY_ENABLE_VIO:-$(config_value VIO_ENABLED 1)}"
 HAND_ENABLED="$(normalize_bool "${FAY_ENABLE_HAND:-$(config_value HAND_ENABLED 1)}")"
 PREVIEW_ENABLED="$(normalize_bool "${FAY_ENABLE_PREVIEW:-$(config_value PREVIEW_ENABLED 1)}")"
 
-DETECTOR="${FAY_HAND_DETECTOR:-$ROOT_DIR/models/hand_detector.rknn}"
-LANDMARK="${FAY_HAND_LANDMARK:-$ROOT_DIR/models/hand_landmarks.rknn}"
+RKNN_DETECTOR="$ROOT_DIR/models/hand_detector.rknn"
+RKNN_LANDMARK="$ROOT_DIR/models/hand_landmarks.rknn"
+ONNX_ROOT="${FAY_ONNX_MODEL_DIR:-$ROOT_DIR/models/onnx/mediapipe_hand-onnx-float}"
+ONNX_DETECTOR="$ONNX_ROOT/hand_detector_op11.onnx"
+ONNX_LANDMARK="$ONNX_ROOT/hand_landmark_detector_op11.onnx"
+ONNX_ANCHORS="$ONNX_ROOT/anchors_palm.npy"
+if [[ -n "${FAY_HAND_DETECTOR:-}" ]]; then
+  DETECTOR="$FAY_HAND_DETECTOR"
+  LANDMARK="${FAY_HAND_LANDMARK:?FAY_HAND_LANDMARK is required with FAY_HAND_DETECTOR}"
+elif [[ -x "$ROOT_DIR/build/fay_rknn_inspect" && -s "$RKNN_DETECTOR" && -s "$RKNN_LANDMARK" ]]; then
+  DETECTOR="$RKNN_DETECTOR"
+  LANDMARK="$RKNN_LANDMARK"
+else
+  DETECTOR="$ONNX_DETECTOR"
+  LANDMARK="$ONNX_LANDMARK"
+fi
+ANCHORS="${FAY_HAND_ANCHORS:-$ONNX_ANCHORS}"
 HAND_CALIB="${FAY_HAND_CALIB:-$ROOT_DIR/config/fays_factory_calib_3500000262160090.yaml}"
 VIO_CALIB="${FAY_VIO_CALIB:-$ROOT_DIR/config/fays_basalt_calib.json}"
 VIO_CONFIG="${FAY_VIO_CONFIG:-$ROOT_DIR/config/basalt_realtime.json}"
@@ -86,7 +101,7 @@ Usage: $0 [options]
   --pipeline-config PATH  Pipeline configuration file
   --spatial BOOL          Initial aggregate VIO + Hand switch
   --vio BOOL              Allow Basalt VIO when spatial is enabled
-  --hand BOOL             Allow RKNN Hand when spatial is enabled
+  --hand BOOL             Allow Hand tracker when spatial is enabled
   --preview BOOL          Enable the HTTP preview service
   --mode MODE             initial capture mode: preview, mpp, raw, or ffv1
   --record-mode MODE      browser Start recording default (mpp, ffv1, or raw)
@@ -291,7 +306,8 @@ stdbuf -oL -eL "$ROOT_DIR/build/fay_algorithm_supervisor" \
     --vio-shm "$VIO_SHM" --preview-shm "$PREVIEW_SHM" \
     --vio-calib "$VIO_CALIB" --vio-config "$VIO_CONFIG" \
     --trajectory "$VIO_OUTPUT" --vio-status "$VIO_STATUS" \
-    --detector "$DETECTOR" --landmark "$LANDMARK" --hand-calib "$HAND_CALIB" \
+     --detector "$DETECTOR" --landmark "$LANDMARK" --anchors "$ANCHORS" \
+     --hand-calib "$HAND_CALIB" \
     --hands "$HAND_OUTPUT" --hand-status "$HAND_STATUS" \
     --vio-log "$VIO_LOG" --hand-log "$HAND_LOG" \
     --hand-fps "${FAY_HAND_FPS:-20}" \

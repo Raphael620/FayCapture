@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -52,6 +53,7 @@ struct Options {
     std::filesystem::path vio_status_path;
     std::filesystem::path detector_path;
     std::filesystem::path landmark_path;
+    std::filesystem::path anchors_path;
     std::filesystem::path hand_calibration;
     std::filesystem::path hands_path;
     std::filesystem::path hand_status_path;
@@ -98,6 +100,7 @@ void usage(const char* executable) {
               << "  --vio-status PATH         VIO timing status JSON\n"
               << "  --detector PATH           RKNN detector model\n"
               << "  --landmark PATH           RKNN landmark model\n"
+              << "  --anchors PATH            ONNX palm anchors (.npy)\n"
               << "  --hand-calib PATH         Factory stereo calibration\n"
               << "  --hands PATH              Hand JSONL output\n"
               << "  --hand-status PATH        Hand live status JSON\n"
@@ -132,6 +135,7 @@ Options parse_options(int argc, char** argv) {
         else if (argument == "--vio-status") options.vio_status_path = next();
         else if (argument == "--detector") options.detector_path = next();
         else if (argument == "--landmark") options.landmark_path = next();
+        else if (argument == "--anchors") options.anchors_path = next();
         else if (argument == "--hand-calib") options.hand_calibration = next();
         else if (argument == "--hands") options.hands_path = next();
         else if (argument == "--hand-status") options.hand_status_path = next();
@@ -357,6 +361,11 @@ public:
             poll_children();
         } else if (command == "shutdown") {
             g_stop.store(true, std::memory_order_relaxed);
+        } else if (command.rfind("snapshot ", 0) == 0) {
+            const std::filesystem::path session = command.substr(9);
+            if (session.empty() || !snapshot(session)) {
+                return "{\"ok\":false,\"error\":\"cannot snapshot spatial results\"}\n";
+            }
         } else {
             return "{\"ok\":false,\"error\":\"unknown algorithm command\"}\n";
         }
@@ -404,6 +413,27 @@ private:
         std::filesystem::remove(options_.hand_status_path, error);
     }
 
+    bool snapshot(const std::filesystem::path& session) const {
+        std::error_code error;
+        std::filesystem::create_directories(session, error);
+        if (error) return false;
+        const std::array<std::pair<std::filesystem::path, std::filesystem::path>, 5> files{{
+            {options_.trajectory_path, session / "vio.csv"},
+            {options_.hands_path, session / "hands.jsonl"},
+            {options_.vio_status_path, session / "vio_status.json"},
+            {options_.hand_status_path, session / "hand_status.json"},
+            {options_.status_path, session / "spatial_status.json"}}};
+        bool copied = false;
+        for (const auto& [source, destination] : files) {
+            if (source.empty() || !std::filesystem::is_regular_file(source)) continue;
+            error.clear();
+            std::filesystem::copy_file(source, destination,
+                                       std::filesystem::copy_options::overwrite_existing, error);
+            if (!error) copied = true;
+        }
+        return copied;
+    }
+
     void start_all() {
         ++generation_;
         last_error_.clear();
@@ -424,7 +454,8 @@ private:
             const std::vector<std::string> arguments{
                 options_.hand_executable.string(), "--shm", options_.preview_shm,
                 "--detector", options_.detector_path.string(), "--landmark",
-                options_.landmark_path.string(), "--calib", options_.hand_calibration.string(),
+                options_.landmark_path.string(), "--anchors", options_.anchors_path.string(),
+                "--calib", options_.hand_calibration.string(),
                 "--output", options_.hands_path.string(), "--status",
                 options_.hand_status_path.string(), "--max-fps", std::to_string(options_.hand_fps),
                 "--detector-interval", std::to_string(options_.detector_interval)};

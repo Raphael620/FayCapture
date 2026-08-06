@@ -89,12 +89,14 @@ scripts/run_rk3588_pipeline.sh --record-mode ffv1
 `Stop capture` 关闭采集服务。对应的本机控制 socket 默认是
 `/tmp/fay_capture_control.sock`，命令为 `status`、`start_recording mpp`、`stop_recording`
 和 `shutdown`。算法监管 socket 是 `/tmp/fay_algorithm_control.sock`，命令为 `status`、`start`、
-`stop`、`restart` 和 `shutdown`。重启 `fay_preview` 不会停止采集、VIO 或 Hand Tracker。
+`stop`、`restart`、`snapshot <session>` 和 `shutdown`。浏览器停止录制时 Preview 会调用 snapshot，
+把当时的 VIO、Hand 和状态文件独立复制到该会话。重启 `fay_preview` 不会停止采集、VIO 或 Hand Tracker。
 
-页面的双目 MJPEG 是质量 80、宽度上限 1600 的监控预览；当前页面显示的是由 SDK 工厂鱼眼标定
-生成的双目矫正图像，原始采集和录制数据仍保持 SDK 原始图像。Hand Tracker 也使用同一套矫正映射，
-三维输出旋回左目原始光学坐标系，因此可以和 VIO/相机外参对齐。`/api/calibration` 会返回 Spatial
-View 使用的真实左右目和 IMU 位置关系。
+页面的双目 MJPEG 是质量 80、宽度上限 1600 的监控预览，默认显示 SDK 原始鱼眼图像；仅显式传入
+`--rectify-preview` 才矫正浏览器画面。Hand Tracker 同样默认在半分辨率原始鱼眼图像上检测，只在
+三角化时通过 `cv::fisheye::undistortPoints` 把像素变成标定射线，三维输出始终是 `camera0` 原始
+光学坐标。`/api/calibration` 返回 SDK 工厂外参；Spatial View 使用
+`p_cam1 = R_cam1_cam0 p_cam0 + t_cam1_cam0` 和 `p_cam0 = R_cam0_imu p_imu + t_cam0_imu`。
 
 ### 录制编码选择
 
@@ -166,6 +168,8 @@ MPP 编码依赖板端 GStreamer `mpph265enc` 插件。视频编码在线程/子
 | `imu.bin` | 是 | 是 | 固定长度 `ImuRecord` 序列，保留用于高性能/兼容旧解析器 |
 | `frames.csv` / `video_frames.csv` | 是 | 是 | 帧时间戳、图像属性和索引 |
 | `sync.csv` | 是 | 是 | 每帧对应的 IMU 序号区间 |
+| `vio.csv` | 是 | 是 | 停止录制时快照的 Basalt 位姿（纳秒时间戳、位置、四元数） |
+| `hands.jsonl` | 是 | 是 | 停止录制时快照的双目 2D/3D Hand 结果 |
 
 当前配置下 SDK 返回一张上下拼接图像：总尺寸约 `1280 × 1600`，上、下各为一个 1280×800 单目图。
 以 `frames.csv` 的实际值为准。
@@ -177,6 +181,25 @@ python3 tools/inspect_session.py /home/pi/captures/<session>
 python3 tools/export_imu_csv.py /home/pi/captures/<session>
 python3 tools/extract_stereo_frame.py /home/pi/captures/<session> --index 100
 ```
+
+转换为 HumanEgo 文档序列（Python 标准库 + 系统 `ffmpeg`/`ffprobe`，不需要 pip）：
+
+```bash
+python3 tools/convert_to_humanego.py /home/pi/captures/<session>
+python3 tools/convert_to_humanego.py /home/pi/captures/<session> --camera right --output /data/out
+```
+
+输出位于 `<session>/humanego/preprocess/all_data/<frame>/`，包含 `rgb.png`、
+`aria_cam_rgb.json`、`aria_hands.json`、`aria_slam.json`、`aria_phases.json` 和
+`training_data.json`。视频帧、VIO 和 Hand 均按 SDK 传感器纳秒时间戳对齐；不执行 HumanEgo 后续模型预处理。
+
+## Hand 推理后端
+
+统一启动脚本在 RKNN 构建和两份 `.rknn` 模型都存在时优先使用 NPU；否则选择
+`models/onnx/mediapipe_hand-onnx-float/*_op11.onnx`，通过已有 OpenCV DNN 在 CPU 上推理。
+ONNX 不引入 ONNX Runtime。也可用 `FAY_HAND_DETECTOR`、`FAY_HAND_LANDMARK` 和
+`FAY_HAND_ANCHORS` 显式指定模型。RK3588 上 ONNX 只用于兼容验证，正常部署仍应使用 RKNN；
+非瑞芯微 x86/ARM 主机可用 `-DFAY_ENABLE_RKNN=OFF` 直接构建 Hand Tracker。
 
 ## Basalt VIO（推荐）
 
