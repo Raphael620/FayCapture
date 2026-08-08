@@ -1,5 +1,15 @@
 # 开发记录
 
+## 2026-08-08：ARM GPIO、SD 存储和平台 UI 默认值
+
+- 工程版本升级为 0.3.0，避免新增硬件和平台行为后覆盖已有 0.2.0 产物。
+- 新增独立 `fay_hardware_controller`，使用 libgpiod v1 API；外接按键默认关闭，板载
+  `GPIO1_A6_LED1` 默认低电平点亮。实机 LED class 为 `/sys/class/leds/user_led`，并保留
+  `/sys/class/leds/led1` 兼容回退。
+- 按键停止录制后自动请求算法监管器快照，保持与网页停止录制相同的会话文件完整性。
+- ARM 在显式存储路径为空时优先使用已挂载可写的 `/dev/mmcblk0p*`，不自动格式化或挂载。
+- ARM 预览默认 portrait，x86_64 默认 landscape；Chromium 包装器增加 `--password-store=basic`。
+
 ## 2026-08-06：正式工程化与双架构发布准备
 
 - UI 不再显示 Palm detector ROI 框，只保留 21 点、骨架、左右手和置信度。

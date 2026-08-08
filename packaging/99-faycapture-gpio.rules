@@ -1,0 +1,9 @@
+# Allow the FayCapture user/group to use the GPIO character devices without
+# granting access to unrelated devices. The controller still handles missing
+# lines gracefully when a board image does not expose a requested signal.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+
+# gpio-leds owns GPIO1_A6, so LED1 is controlled through the LED class rather
+# than requesting the already-busy line from libgpiod. Ubuntu names it user_led.
+SUBSYSTEM=="leds", KERNEL=="user_led", RUN+="/bin/chgrp gpio /sys%p/brightness", RUN+="/bin/chmod 0664 /sys%p/brightness"
+SUBSYSTEM=="leds", KERNEL=="user_led", RUN+="/bin/chgrp gpio /sys%p/trigger", RUN+="/bin/chmod 0664 /sys%p/trigger"

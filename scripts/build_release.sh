@@ -10,10 +10,12 @@ case "$ARCH" in
     aarch64|arm64)
         RKNN=ON
         PREBUILT_BASALT=ON
+        GPIOD=ON
         ;;
     x86_64|amd64)
         RKNN=OFF
         PREBUILT_BASALT=OFF
+        GPIOD=OFF
         if [[ ! -f "$ROOT_DIR/third_party/basalt/build/libbasalt_internal.a" ]]; then
             "$ROOT_DIR/scripts/build_basalt.sh"
         fi
@@ -26,6 +28,7 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_INSTALL_PREFIX=/opt/faycapture \
     -DFAY_ENABLE_BASALT=ON \
     -DFAY_ENABLE_RKNN="$RKNN" \
+    -DFAY_ENABLE_GPIOD="$GPIOD" \
     -DFAY_USE_PREBUILT_BASALT="$PREBUILT_BASALT"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 echo "FayCapture build: $BUILD_DIR"

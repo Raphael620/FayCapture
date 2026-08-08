@@ -60,6 +60,10 @@ HAND_ENABLED=1
 RECORD_MODE=h265
 H265_BACKEND=mpp
 H265_QUALITY=18
+UI_MODE=portrait
+GPIO_ENABLED=1
+GPIO_BUTTON_ENABLED=0
+BOARD_LED_ENABLED=1
 ```
 
 配置优先级为“命令行参数 > `FAY_*` 环境变量 > `config/pipeline_rk3588.conf` > 内置默认值”。例如：
@@ -78,6 +82,33 @@ FAY_ENABLE_SPATIAL=1 FAY_ENABLE_VIO=0 FAY_ENABLE_HAND=1 \
 # 例如改为严格无损 FFV1；命令行优先于配置文件
 scripts/run_pipeline.sh --record-mode ffv1
 ```
+
+### 存储与硬件状态灯
+
+RK3588 配置默认不填写 `OUTPUT_ROOT`。启动器会在显式命令行/环境变量和配置路径都为空时，扫描
+`findmnt` 中已挂载且可写的 `/dev/mmcblk0p*`，将数据写入该挂载点下的
+`FayCapture/captures`。没有可用 SD 挂载时使用 `FALLBACK_OUTPUT_ROOT`，不会自动分区、格式化或
+挂载 `/dev/mmcblk0`。
+
+ARM 的硬件旁路进程为 `fay_hardware_controller`。板载 `led1` 对应原理图信号 `GPIO1_A6_LED1`，
+默认低电平点亮。NanoPi-M6 Ubuntu 24.04 实机暴露为 `/sys/class/leds/user_led`，并保留
+`/sys/class/leds/led1` 兼容回退；sysfs 不可写时再使用 libgpiod 线名和 `gpiochip1` 偏移 6。
+外接按键模块按此前接线建议使用物理 Pin 7；NanoPi-M6 实机映射为 `PIN_07`、`gpiochip4` offset 8，
+低电平有效，默认关闭以避免
+浮空输入误触发。接好线后设置 `GPIO_BUTTON_ENABLED=1`，可同时按需启用模块 LED。
+
+安装包会创建 `gpio` 组并通过 udev 授予 GPIO character device 和 `user_led` 属性权限；首次安装后需
+重新登录桌面会话或重启，当前用户才会获得新组权限。
+
+按键只切换录制，不停止采集服务。停止时会向算法监管 socket 发送 `snapshot <session>`，因此与网页
+停止录制一样保存当前 VIO、Hand 和运行状态文件。控制器本身即使 GPIO 线不可用也不会使采集退出。
+
+### 页面布局与 Chromium
+
+ARM 启动器默认向 `fay_preview` 传入 `--ui-mode portrait`，x86_64 传入 `landscape`。该设置只影响
+CSS 布局，运行期可用 `FAY_UI_MODE` 或 `--ui-mode` 覆盖。运行
+`scripts/install_chrome_mobile_mode.sh` 后，桌面 Chromium 包装器使用移动 UA、触控参数和
+`--password-store=basic`，不再调用桌面 keyring。
 
 `SPATIAL_ENABLED` 是初始总开关；网页可在运行期改变它。`VIO_ENABLED` 和 `HAND_ENABLED` 是本次
 启动的独立许可：配置为 `0` 的算法不会被网页总开关启动，需要修改配置或启动参数后重启流水线。

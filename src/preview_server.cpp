@@ -57,6 +57,7 @@ struct Options {
     std::filesystem::path hand_status_path;
     std::filesystem::path calibration_path;
     bool rectify_preview = false;
+    std::string ui_mode = "landscape";
     std::string control_socket = "/tmp/fay_capture_control.sock";
     std::string algorithm_control_socket = "/tmp/fay_algorithm_control.sock";
 };
@@ -87,6 +88,7 @@ void usage(const char* executable) {
               << "  --hand-status P  Hand status JSON (optional)\n"
               << "  --calib P        Factory calibration for sensor frames/metadata (optional)\n"
               << "  --rectify-preview  Rectify the browser stream (default: source fisheye)\n"
+              << "  --ui-mode MODE     Layout mode: portrait or landscape\n"
               << "  --control-socket P  Capture control socket (optional)\n"
               << "  --algorithm-socket P  VIO/Hand supervisor socket (optional)\n";
 }
@@ -125,6 +127,8 @@ Options parse_options(int argc, char** argv) {
             options.calibration_path = next();
         } else if (argument == "--rectify-preview") {
             options.rectify_preview = true;
+        } else if (argument == "--ui-mode") {
+            options.ui_mode = next();
         } else if (argument == "--control-socket") {
             options.control_socket = next();
         } else if (argument == "--algorithm-socket") {
@@ -139,6 +143,9 @@ Options parse_options(int argc, char** argv) {
     if (options.port < 1 || options.port > 65535 || options.fps < 1 ||
         options.jpeg_quality < 1 || options.jpeg_quality > 100 || options.max_width < 1) {
         throw std::runtime_error("invalid preview option value");
+    }
+    if (options.ui_mode != "portrait" && options.ui_mode != "landscape") {
+        throw std::runtime_error("--ui-mode must be portrait or landscape");
     }
     return options;
 }
@@ -906,6 +913,7 @@ void serve_client(int socket_fd, std::shared_ptr<JpegCache> cache,
 .imu-dock{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);border-top:1px solid var(--line);min-width:0}.imu-panel{background:var(--panel2);min-width:0}.telemetry{padding:8px 12px 9px}.axis{display:grid;grid-template-columns:31px minmax(0,1fr) 76px;gap:7px;align-items:center;margin:7px 0}.axis code{font:11px ui-monospace,monospace;color:#c8d5dd}.track{height:8px;background:#0c1114;border:1px solid #28323a;position:relative}.track:before{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:#4d5b65}.fill{position:absolute;top:1px;bottom:1px;background:var(--cyan);min-width:2px}.fill.neg{background:var(--amber)}.axis output{text-align:right;color:#d9e2e8;font:11px ui-monospace,monospace;white-space:nowrap}.orientation{padding:8px 12px 9px}.orientation canvas{width:100%;max-width:100%;height:190px;background:#0d1216;display:block}
 .side{height:100%;display:grid;grid-template-rows:auto auto 1fr;gap:12px}.metric-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line)}.metric{background:var(--panel2);padding:11px 12px;min-width:0}.metric label{display:block;color:var(--muted);font-size:9px;text-transform:uppercase;letter-spacing:.08em;margin-bottom:6px}.metric strong{font-size:18px;font-weight:600}.metric small{display:block;color:var(--muted);font-size:10px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vio-box{padding:10px 12px}.vio-box canvas{width:100%;height:150px;display:block;background:#0d1216}.vio-values{display:flex;align-items:center;gap:18px;margin-top:8px;padding:7px 9px;background:#10161b;border-left:2px solid var(--cyan);font:11px ui-monospace,monospace;color:var(--muted)}.vio-values strong{color:#d9e2e8;font-weight:600}.spatial-panel{display:flex;flex-direction:column}.scene{padding:10px 12px;display:flex;flex:1;flex-direction:column}.scene canvas{width:100%;height:235px;min-height:210px;background:#0d1216;display:block}.legend{display:flex;gap:14px;color:var(--muted);font-size:10px;margin-top:7px;flex-wrap:wrap}.legend span:before{content:"";display:inline-block;width:9px;height:2px;margin-right:5px;vertical-align:middle;background:#b8c6ce}.legend .imu:before{background:var(--green)}.legend .left:before{background:var(--cyan)}.legend .right:before{background:var(--red)}.scene-note{color:var(--muted);font-size:10px;margin-top:6px;overflow-wrap:anywhere}.raw-status{margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;border-top:1px solid var(--line);padding:10px 12px;background:#10161b;color:var(--muted);font-size:10px}.raw-status strong{color:#cbd6dc;font-weight:500}
 @media(max-width:1200px){.layout{grid-template-columns:1fr}.side{height:auto;grid-template-columns:1fr 1fr;grid-template-rows:auto auto}.side .status-panel{grid-column:1/-1}.spatial-panel{min-height:360px}}@media(max-width:720px){.app{padding:13px 10px}.topbar{align-items:flex-start;flex-direction:column}.brand{width:100%}.controls{width:100%;display:grid;grid-template-columns:1fr 1fr;justify-content:stretch}.controls .chip,.controls .btn{width:100%;justify-content:center}.meta{grid-template-columns:repeat(2,1fr)}.imu-dock,.side{grid-template-columns:1fr}.side .status-panel{grid-column:auto}.metric strong{font-size:16px}.vio-values{gap:10px;justify-content:space-between}.image-stage img{max-height:none}.raw-status{align-items:flex-start;flex-direction:column;gap:4px}}
+body.ui-portrait .app{max-width:980px;padding:13px 12px 20px}body.ui-portrait .topbar{align-items:flex-start;flex-direction:column}.ui-portrait .brand{width:100%}.ui-portrait .controls{width:100%;display:grid;grid-template-columns:1fr 1fr;justify-content:stretch}.ui-portrait .controls .chip,.ui-portrait .controls .btn{width:100%;justify-content:center}.ui-portrait .layout{grid-template-columns:1fr}.ui-portrait .side{height:auto;grid-template-columns:1fr;grid-template-rows:auto auto auto}.ui-portrait .side .status-panel{grid-column:auto}.ui-portrait .meta{grid-template-columns:repeat(2,1fr)}.ui-portrait .imu-dock{grid-template-columns:1fr}.ui-portrait .image-stage img{max-height:none}
 </style>
 </head>
 <body>
@@ -967,9 +975,14 @@ calibrationLoop();systemLoop();trajectoryLoop();requestAnimationFrame(animate);
 </body>
 </html>
 )FAY";
+        std::string page = kPage;
+        const std::string body_tag = "<body>";
+        const std::string body_with_mode = "<body class=\"ui-" + options.ui_mode + "\">";
+        const std::size_t body_position = page.find(body_tag);
+        if (body_position != std::string::npos) page.replace(body_position, body_tag.size(), body_with_mode);
         std::ostringstream response;
         response << "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
-                 << sizeof(kPage) - 1U << "\r\nConnection: close\r\n\r\n" << kPage;
+                 << page.size() << "\r\nConnection: close\r\n\r\n" << page;
         (void)send_text(socket_fd, response.str());
     } else {
         (void)send_text(socket_fd, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");

@@ -8,5 +8,5 @@ sudo apt-get install -y \
     ffmpeg v4l-utils python3
 
 if [[ "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ]]; then
-    sudo apt-get install -y gstreamer1.0-tools
+    sudo apt-get install -y gstreamer1.0-tools gpiod libgpiod-dev
 fi

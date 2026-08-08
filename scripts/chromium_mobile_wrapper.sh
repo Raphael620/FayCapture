@@ -13,6 +13,7 @@ DEFAULT_MOBILE_UA="Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (
 MOBILE_UA="${FAY_CHROME_USER_AGENT:-$DEFAULT_MOBILE_UA}"
 
 exec "$CHROMIUM_BINARY" \
+    --password-store=basic \
     --user-agent="$MOBILE_UA" \
     --force-device-scale-factor="${FAY_CHROME_SCALE:-1.25}" \
     --touch-events=enabled \

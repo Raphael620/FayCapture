@@ -162,24 +162,24 @@ scripts/package_release.sh
 产物写入 `release/`：
 
 ```text
-faycapture-0.2.0-rk3588-aarch64.tar.gz   # 在 RK3588 构建
-faycapture_0.2.0_arm64.deb
-faycapture-0.2.0-x86_64.tar.gz           # 在 x64 Ubuntu 构建
-faycapture_0.2.0_amd64.deb
+faycapture-0.3.0-rk3588-aarch64.tar.gz   # 在 RK3588 构建
+faycapture_0.3.0_arm64.deb
+faycapture-0.3.0-x86_64.tar.gz           # 在 x64 Ubuntu 构建
+faycapture_0.3.0_amd64.deb
 SHA256SUMS.txt
 ```
 
 Debian 包：
 
 ```bash
-sudo apt install ./faycapture_0.2.0_arm64.deb
+sudo apt install ./faycapture_0.3.0_arm64.deb
 faycapture
 ```
 
 tar.gz 使用系统布局，解压后执行安装助手：
 
 ```bash
-sudo tar -xzf faycapture-0.2.0-rk3588-aarch64.tar.gz -C /
+sudo tar -xzf faycapture-0.3.0-rk3588-aarch64.tar.gz -C /
 /opt/faycapture/scripts/install_tarball.sh
 ```
 
@@ -220,7 +220,8 @@ scripts/install_chrome_mobile_mode.sh
 ```
 
 启动包装器会按当前 Chromium 主版本生成移动端 UA；可用 `FAY_CHROME_SCALE` 调整缩放，或用
-`FAY_CHROME_USER_AGENT` 覆盖默认 UA。
+`FAY_CHROME_USER_AGENT` 覆盖默认 UA。包装器还使用 `--password-store=basic`，避免 Linux
+Chromium 每次启动请求桌面 keyring 密码。
 
 ### 配置优先级
 
@@ -229,7 +230,9 @@ scripts/install_chrome_mobile_mode.sh
 常用项：
 
 ```ini
-OUTPUT_ROOT=/media/pi/SDCARD/captures
+# RK3588 留空时自动选择已挂载且可写的 /dev/mmcblk0p*；也可显式填写路径
+OUTPUT_ROOT=
+FALLBACK_OUTPUT_ROOT=/home/pi/captures
 RECORD_MODE=h265
 VIDEO_FPS=25
 H265_BACKEND=mpp
@@ -237,6 +240,10 @@ H265_QUALITY=18
 SPATIAL_ENABLED=1
 VIO_ENABLED=1
 HAND_ENABLED=1
+UI_MODE=portrait
+GPIO_ENABLED=1
+GPIO_BUTTON_ENABLED=0
+BOARD_LED_ENABLED=1
 ```
 
 示例：
@@ -255,6 +262,21 @@ FAY_H265_QUALITY=14 scripts/run_pipeline.sh
 SDK 满分辨率没有图像 callback，并在约 2 秒后报 `Stereo timeout`（IMU callback 仍正常）。因此
 限制来自当前相机/固件，而不是 MPP 编码器，正式配置保持 25 FPS。更换硬件/固件后，应先用 V4L2
 buffer 时间戳和 SDK callback 计数验证真实帧率，再提高该值。
+
+RK3588 的默认存储顺序是：命令行 `--output`、`FAY_OUTPUT_ROOT`、配置中的非空
+`OUTPUT_ROOT`、已挂载且可写的 `/dev/mmcblk0p*` 下的 `FayCapture/captures`、
+`FALLBACK_OUTPUT_ROOT`。程序不会自动格式化或强制挂载 SD 卡；桌面环境应先完成分区挂载。
+
+ARM 版本会独立启动 `fay_hardware_controller`。板载 LED 使用原理图信号
+`GPIO1_A6_LED1`（默认低电平点亮）。NanoPi-M6 实机中的 LED class 名称为
+`/sys/class/leds/user_led`，同时保留 `/sys/class/leds/led1` 兼容回退。程序运行但未录制时常亮，
+录制时慢闪，控制 socket 不可用或采集异常时快闪。外接按键默认关闭，接线确认后将
+`GPIO_BUTTON_ENABLED=1`，按键默认使用物理 Pin 7（line `PIN_07`、`gpiochip4` offset 8）、低电平
+有效，一次按下切换录制启停。GPIO 设备权限由
+ARM deb 包的 udev 规则配置；源码运行时需确保当前用户有 GPIO 设备访问权限。
+
+`UI_MODE=portrait` 只改变预览页面布局，不改变采集和算法链路；ARM 默认竖排，x86_64 默认横排，
+也可以使用 `--ui-mode portrait|landscape` 覆盖。
 
 ## 每次录制的数据
 

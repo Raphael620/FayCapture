@@ -12,6 +12,7 @@ image callback ─► fixed frame pool ─► recorder thread ─┬─► raw /
 IMU callback   ─► fixed SPSC IMU ring ────────────────┴─► VIO shared-memory rings ─► Basalt
                                                                                      ▲
 fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ───────────────────┘
+hardware controller ─► capture control socket / algorithm snapshot
 ```
 
 `recorder thread` 是数据扇出点。虽然名称保留为 recorder，它在 `preview` 模式中不写盘，仍负责按
@@ -24,6 +25,7 @@ fay_preview UI ─► local control socket ─► fay_algorithm_supervisor ─�
 | `fay_capture` | SDK 生命周期、采集、排序、记录、发布共享内存 | 固定图像池 + SPSC IMU 环 | SDK 回调中编码、I/O、网络、VIO |
 | `fay_preview` | JPEG、MJPEG HTTP、标定状态和轨迹页面 | latest-frame，仅保留最新图像 | 回压采集端或读取 VIO 输入环 |
 | `fay_algorithm_supervisor` | VIO/Hand 生命周期、重初始化、状态和异常退出码 | 不处理传感器数据 | 承担采集、图像算法或网页渲染 |
+| `fay_hardware_controller` | ARM 按键去抖、录制切换、板载/模块 LED 状态 | 独立进程、状态轮询 | 不接触采集帧和算法输入 |
 | `fay_vio_*` | 读取时间同步的双目/IMU 并写轨迹 | 独立图像 / IMU 共享内存环 | 阻塞或控制采集端 |
 | `fay_hand_tracker` | latest-frame 鱼眼双目、RKNN/ONNX 手部检测、形状约束与三角化 | 只读 Preview 共享内存 | 反压采集或与 VIO 交叉调度左右目 |
 | FFV1 子进程 | 无损压缩 | 独立预分配、有界队列 | 占用 SDK 回调或主记录队列 |

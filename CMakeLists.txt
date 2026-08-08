@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(FayCapture VERSION 0.2.0 LANGUAGES CXX)
+project(FayCapture VERSION 0.3.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
@@ -36,6 +36,7 @@ set(RKNN_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn"
 option(FAY_ENABLE_BASALT "Build the Basalt VIO adapter" ON)
 option(FAY_ENABLE_RKNN "Build the RKNN hand backend" ${FAY_RKNN_DEFAULT})
 option(FAY_USE_PREBUILT_BASALT "Use the bundled architecture-specific Basalt library" ${FAY_RKNN_DEFAULT})
+option(FAY_ENABLE_GPIOD "Build the libgpiod hardware button/LED controller" ${FAY_RKNN_DEFAULT})
 
 # Support both the minimal in-tree SDK layout and the original vendor release.
 if(EXISTS "${FAYS_SDK_ROOT}/lib/${FAYS_ARCH}/libfays_vikit.so")
@@ -96,6 +97,18 @@ add_executable(fay_algorithm_supervisor
 target_include_directories(fay_algorithm_supervisor PRIVATE include)
 target_link_libraries(fay_algorithm_supervisor PRIVATE Threads::Threads)
 target_compile_options(fay_algorithm_supervisor PRIVATE ${FAY_COMMON_WARNINGS})
+
+if(FAY_ENABLE_GPIOD)
+    find_path(GPIOD_INCLUDE_DIR gpiod.h
+        PATHS /usr/include /usr/local/include REQUIRED)
+    find_library(GPIOD_LIBRARY NAMES gpiod
+        PATHS /usr/lib /usr/local/lib REQUIRED)
+
+    add_executable(fay_hardware_controller src/hardware_controller.cpp)
+    target_include_directories(fay_hardware_controller PRIVATE "${GPIOD_INCLUDE_DIR}")
+    target_link_libraries(fay_hardware_controller PRIVATE Threads::Threads "${GPIOD_LIBRARY}")
+    target_compile_options(fay_hardware_controller PRIVATE ${FAY_COMMON_WARNINGS})
+endif()
 
 add_executable(fay_preview_publish_image
     tools/preview_publish_image.cpp
@@ -186,6 +199,9 @@ endif()
 if(TARGET fay_rknn_inspect)
     list(APPEND FAY_RUNTIME_TARGETS fay_rknn_inspect)
 endif()
+if(TARGET fay_hardware_controller)
+    list(APPEND FAY_RUNTIME_TARGETS fay_hardware_controller)
+endif()
 install(TARGETS ${FAY_RUNTIME_TARGETS} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(FILES "${FAYS_VIKIT_LIBRARY}" "${FAYS_FT602_LIBRARY}"
@@ -211,6 +227,9 @@ install(DIRECTORY docs/ DESTINATION docs PATTERN "*.bak*" EXCLUDE)
 install(DIRECTORY desktop/ DESTINATION desktop)
 install(DIRECTORY "${FAYS_SDK_ROOT}/include/" DESTINATION include)
 install(FILES "${FAYS_SDK_ROOT}/udev/51-ftd3xx.rules" DESTINATION share/faycapture/udev)
+if(TARGET fay_hardware_controller)
+    install(FILES packaging/99-faycapture-gpio.rules DESTINATION share/faycapture/udev)
+endif()
 install(FILES README.md DESTINATION .)
 
 set(CPACK_PACKAGE_NAME faycapture)
@@ -227,7 +246,8 @@ set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS
     "libopencv-dev, libtbb-dev, libfmt-dev, ffmpeg, python3, v4l-utils")
 if(FAYS_ARCH STREQUAL "aarch64")
-    string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS ", gstreamer1.0-tools")
+    string(APPEND CPACK_DEBIAN_PACKAGE_DEPENDS
+        ", gstreamer1.0-tools, libgpiod2 | libgpiod2t64")
 endif()
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/prerm")
